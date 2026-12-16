@@ -727,6 +727,47 @@ fn extract_matching_skips_reallocation_when_no_events_match_and_preserves_fifo()
     );
 }
 
+/// The batch is what GNU `gobble_input` would have moved into `kbd_buffer`:
+/// events that arrive later join the next one.
+#[test]
+fn batch_keeps_its_extent_while_the_queue_changes() {
+    use crate::emacs_core::eval::keyboard::KeyEvent;
+    let key = |ch| InputEvent::key_press(KeyEvent::char(ch));
+    let resize = || InputEvent::Resize {
+        width: 800,
+        height: 600,
+        scale_factor: 1.0,
+        emacs_frame_id: 1,
+    };
+    let mut queue = FrontendEventQueue::default();
+    queue.push_back(key('a'));
+    queue.push_back(resize());
+    queue.push_back(key('b'));
+    queue.begin_batch();
+    queue.push_back(key('c'));
+    queue.push_back(resize());
+
+    let a = queue.pop_visible_front().unwrap();
+    queue.push_front(a);
+    queue.pop_visible_front();
+    assert_eq!(
+        queue
+            .extract_matching(|event| matches!(event, InputEvent::Resize { .. }))
+            .len(),
+        2
+    );
+    assert!(queue.batch_has_readable_input(false), "`b` is left");
+    queue.pop_visible_front();
+    assert!(!queue.batch_has_readable_input(false), "`c` came later");
+
+    queue.push_back(key('d'));
+    queue.pop_visible_front();
+    assert!(
+        queue.batch_has_readable_input(false),
+        "reading `c` collected `d` with it"
+    );
+}
+
 #[test]
 fn native_menu_bar_dispatch_table_roots_uninterned_sym_ids_for_gc() {
     use crate::emacs_core::eval::keyboard::NativeMenuBarEventKey;

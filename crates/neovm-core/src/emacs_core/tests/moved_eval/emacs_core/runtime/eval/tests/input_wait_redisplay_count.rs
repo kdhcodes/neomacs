@@ -807,6 +807,58 @@ fn queued_host_burst_runs_one_initial_redisplay_then_skips_until_queue_drains() 
     assert_pre_count(&mut eval, 2);
 }
 
+/// Reads `a`..`e` where `d` and `e` arrive after `a` was read, and returns the
+/// redisplay count after each read.
+fn redisplays_while_input_keeps_arriving(interrupt: &str) -> Vec<i64> {
+    let mut eval = counted_context();
+    eval.eval_str(&format!("(set-input-interrupt-mode {interrupt})"))
+        .expect("choose how input is collected");
+    let owner = InputGateOwner::install(&mut eval);
+    let send = |keys: &[char]| {
+        owner
+            .publisher()
+            .send_batch(
+                keys.iter()
+                    .map(|key| InputEvent::key_press(KeyEvent::char(*key)))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+    };
+    send(&['a', 'b', 'c']);
+    ['a', 'b', 'c', 'd', 'e']
+        .into_iter()
+        .map(|expected| {
+            let (keys, _) = eval.read_key_sequence().expect("read queued key");
+            assert_eq!(keys, vec![Value::fixnum(expected as i64)]);
+            if expected == 'a' {
+                send(&['d', 'e']);
+            }
+            eval.eval_symbol("idle-wake-pre-count")
+                .unwrap()
+                .as_fixnum()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// GNU `get_input_pending` (`src/keyboard.c:8055`) calls `gobble_input` only
+/// once the collected events are used up, unless input interrupts Emacs. The NS
+/// port turns those interrupts off (`src/nsterm.m:5965`), so `read_char`
+/// redisplays before each batch even when commands cannot keep up.
+#[test]
+fn input_collected_without_interrupts_redisplays_once_per_batch() {
+    assert_eq!(
+        redisplays_while_input_keeps_arriving("nil"),
+        [1, 1, 1, 2, 2]
+    );
+}
+
+/// With interrupt-driven input, as on X, GNU collects events as they arrive.
+#[test]
+fn input_collected_by_interrupts_redisplays_once_per_burst() {
+    assert_eq!(redisplays_while_input_keeps_arriving("t"), [1, 1, 1, 1, 1]);
+}
+
 /// GNU `read_char` (`src/keyboard.c:2700-2721`, `:12042-12053`):
 /// `detect_input_pending_run_timers(0)` runs due timers without forcing
 /// display; while `input_pending && input_was_pending`, redisplay stays

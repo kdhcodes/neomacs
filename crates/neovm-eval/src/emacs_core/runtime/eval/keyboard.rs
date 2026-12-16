@@ -7673,10 +7673,24 @@ impl crate::emacs_core::eval::Context {
     /// GNU `read_char` exit (`src/keyboard.c:3424`): `input_was_pending = input_pending;`
     /// Must not consume leading internal frontend events (e.g. a
     /// `PresentationRetired` following a just-read `PresentedPointer`).
+    ///
+    /// GNU samples only events it has already collected. With interrupt-driven
+    /// input that is everything that has arrived. Without it, `gobble_input`
+    /// runs only once the previous batch is used up (`src/keyboard.c:8055`), so
+    /// events that arrived since must not count.
     fn latch_read_char_input_was_pending(&mut self) {
-        self.stage_ready_host_input_events_nonblocking();
-        let pending = self.has_pending_read_char_host_input()
-            || self.command_loop.keyboard.has_pending_low_level_input();
+        let host_input_pending = if self.input_mode_interrupt() {
+            self.stage_ready_host_input_events_nonblocking();
+            self.has_pending_read_char_host_input()
+        } else {
+            let track_mouse = self.track_mouse_enabled();
+            self.command_loop
+                .keyboard
+                .pending_input_events
+                .batch_has_readable_input(track_mouse)
+        };
+        let pending =
+            host_input_pending || self.command_loop.keyboard.has_pending_low_level_input();
         self.set_input_was_pending(pending);
     }
 
@@ -7760,6 +7774,10 @@ impl crate::emacs_core::eval::Context {
                         // before redisplay so `redisplay-skip-fontification-on-input`
                         // observes it, then perform one feedback redisplay.
                         self.set_input_was_pending(true);
+                        self.command_loop
+                            .keyboard
+                            .pending_input_events
+                            .begin_batch();
                         self.run_main_lisp_in_read_char(|ctx| ctx.redisplay_for_input_wait())?;
                         match self.pop_queued_read_char_event(idle_policy)? {
                             QueuedReadCharEvent::Event(event) => return Ok(Some(event)),

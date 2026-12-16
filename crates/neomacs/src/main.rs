@@ -6131,6 +6131,7 @@ impl GraphicalConnectionEstablisher for LateGraphicalConnectionEstablisher {
                 // handle is free to drop.
                 drop(input);
                 eval.set_display_host(host);
+                use_gui_input_mode(eval);
                 eval.set_native_menu_bar_refresh_handler(
                     neovm_core::emacs_core::menu::native_menu_bar::build_deep_snapshot,
                 );
@@ -6388,10 +6389,20 @@ fn install_gui_host(
         install,
     );
     evaluator.set_display_host(host);
+    use_gui_input_mode(evaluator);
     evaluator.set_native_menu_bar_refresh_handler(
         neovm_core::emacs_core::menu::native_menu_bar::build_deep_snapshot,
     );
     (input_publisher, input, font_display)
+}
+
+/// GNU `ns_term_init` calls `Fset_input_interrupt_mode (Qnil)`
+/// (src/nsterm.m:5965), so `read_char` redisplays once per input batch; the
+/// X ports turn interrupt input on instead (src/xterm.c:32272).
+fn use_gui_input_mode(eval: &mut Context) {
+    if cfg!(target_os = "macos") {
+        eval.set_input_mode_interrupt(false);
+    }
 }
 
 /// Carry native input, font changes and raster changes from the render side

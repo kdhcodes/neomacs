@@ -63,6 +63,9 @@ pub(crate) fn report_frame_shader_failure(
 #[doc(hidden)]
 pub struct FrontendEventQueue {
     events: VecDeque<InputEvent>,
+    /// How many leading events the current batch holds. Later ones arrived
+    /// after it was collected. See [`Self::begin_batch`].
+    batch: usize,
 }
 
 impl FrontendEventQueue {
@@ -77,12 +80,27 @@ impl FrontendEventQueue {
             !self.events.front().is_some_and(is_internal),
             "internal frontend events must be serviced before visible input is popped"
         );
+        self.pop_front()
+    }
+
+    fn pop_front(&mut self) -> Option<InputEvent> {
+        if self.batch == 0 {
+            self.begin_batch();
+        }
+        self.batch = self.batch.saturating_sub(1);
         self.events.pop_front()
     }
 
     #[doc(hidden)]
     pub fn push_front(&mut self, event: InputEvent) {
         self.events.push_front(event);
+        self.batch += 1;
+    }
+
+    /// Make every queued event one batch, as GNU `gobble_input` moves all
+    /// waiting terminal input into `kbd_buffer`.
+    pub(crate) fn begin_batch(&mut self) {
+        self.batch = self.events.len();
     }
 
     /// Extract every queued event matching `predicate` in FIFO order while
@@ -95,12 +113,16 @@ impl FrontendEventQueue {
         let Some(first_match) = self.events.iter().position(&mut predicate) else {
             return Vec::new();
         };
+        let batch = self.batch;
         let mut extracted = Vec::new();
         let mut kept = VecDeque::with_capacity(self.events.len().saturating_sub(1));
         for (idx, event) in self.events.drain(..).enumerate() {
             if idx < first_match {
                 kept.push_back(event);
             } else if idx == first_match || predicate(&event) {
+                if idx < batch {
+                    self.batch -= 1;
+                }
                 extracted.push(event);
             } else {
                 kept.push_back(event);
@@ -135,6 +157,8 @@ impl FrontendEventQueue {
             }
             _ => {}
         }
+        // Merging can remove events from the tail of the batch.
+        self.batch = self.batch.min(self.events.len());
         self.events.push_back(event);
     }
 
@@ -267,7 +291,7 @@ impl FrontendEventQueue {
         let FrontendEventSemantics::Internal(action) = semantics(self.events.front()?) else {
             return None;
         };
-        self.events.pop_front();
+        self.pop_front();
         Some(action)
     }
 
@@ -281,6 +305,13 @@ impl FrontendEventQueue {
         self.events
             .iter()
             .any(|event| counts_as_input(event, query, track_mouse, &ignored_while_no_input))
+    }
+
+    /// Whether the current batch still holds an event that blocks a reader.
+    pub(crate) fn batch_has_readable_input(&self, track_mouse: bool) -> bool {
+        self.events.iter().take(self.batch).any(|event| {
+            counts_as_input(event, FrontendInputQuery::Readable, track_mouse, &|_| false)
+        })
     }
 }
 
