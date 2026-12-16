@@ -1798,6 +1798,13 @@ impl RetainedWindowMatrix {
         self.cursor_only_replay_with_forced_start(curr, false, None)
     }
 
+    /// Whether both bodies reserve the same line-number field. Its width follows
+    /// the viewport's largest number, so it can change with the start alone.
+    /// The cell width needs no comparison: its face is part of the key.
+    pub(crate) fn same_line_number_field(&self, other: &Self) -> bool {
+        self.display_snapshot.line_number_cols == other.display_snapshot.line_number_cols
+    }
+
     /// Whether only point changed since this valid retained matrix was built
     /// (GNU `try_cursor_movement` entry condition, `src/xdisp.c:19880-19885,
     /// 20098-20118`). Used by the full-walk fallback when cursor-only replay

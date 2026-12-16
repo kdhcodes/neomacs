@@ -49,6 +49,8 @@ pub(crate) struct RowProgramGeometry {
     pub word_wrap: bool,
     pub word_wrap_policy: neovm_core::window::WordWrapPolicy,
     pub fringe: Option<crate::buffer_source::fringe_arrows::TruncationContinuationFringeRequest>,
+    /// Width of the line-number field, which `width` and `text_origin` exclude.
+    pub line_number_width: f32,
     pub width: f32,
     pub text_origin: DisplayRowTextAreaOrigin,
     pub metrics: DisplayRowFallbackMetrics,
@@ -85,6 +87,15 @@ impl RowProgramGeometry {
     }
 
     fn layout(&self) -> DisplayRowLayout {
+        // As for canonical text rows: the calculator takes the whole text area
+        // and the line-number field separately.
+        let mut pixel_calc = PixelCalcContext::for_chrome_row(
+            self.width + self.line_number_width,
+            self.metrics.char_width(),
+            self.metrics.row_height(),
+            Default::default(),
+        );
+        pixel_calc.line_number_pixel_width = f64::from(self.line_number_width);
         DisplayRowLayout {
             role: GlyphRowRole::Text,
             y_px: 0.0,
@@ -92,14 +103,9 @@ impl RowProgramGeometry {
             ascent_px: self.metrics.ascent(),
             char_width_px: self.metrics.char_width(),
             tab_policy: self.tabs.clone(),
-            line_number_width_px: 0.0,
+            line_number_width_px: self.line_number_width,
             base_face: RenderFaceRef::FaceId(self.base_face),
-            pixel_calc: PixelCalcContext::for_chrome_row(
-                self.width,
-                self.metrics.char_width(),
-                self.metrics.row_height(),
-                Default::default(),
-            ),
+            pixel_calc,
             space_image_params: None,
             line_wrap: self.line_wrap(),
         }

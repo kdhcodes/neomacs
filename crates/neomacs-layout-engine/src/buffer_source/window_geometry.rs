@@ -520,8 +520,17 @@ impl BufferWindowLocalDisplayPolicy {
     /// are allowed at all.  In particular, GNU forbids them in minibuffers even
     /// when an echo-area buffer has `display-line-numbers` enabled.
     pub(crate) fn from_window(buffer: &impl LayoutBufferView, params: &WindowParams) -> Self {
+        Self::for_line_number_mode(buffer, params.display_line_numbers)
+    }
+
+    /// The same policy for a window whose typed line-number mode is already
+    /// known, such as a retained one.
+    pub(crate) fn for_line_number_mode(
+        buffer: &impl LayoutBufferView,
+        line_number_mode: DisplayLineNumbersMode,
+    ) -> Self {
         Self {
-            line_number_mode: params.display_line_numbers,
+            line_number_mode,
             line_number_offset: buffer_local_int(buffer, LayoutVar::DisplayLineNumbersOffset, 0),
             line_number_major_tick: buffer_local_int(
                 buffer,
@@ -595,6 +604,22 @@ impl BufferWindowLocalDisplayPolicy {
         } else {
             access.begv()
         }
+    }
+
+    /// The number shown for the physical line starting at `line_start` when it
+    /// does not hold point, or `None` when its appearance depends on more than
+    /// that line: relative numbering, and the separate face of major ticks.
+    pub(crate) fn absolute_line_number<B: LayoutBufferView>(
+        self,
+        access: &RustBufferAccess<'_, B>,
+        line_start: i64,
+    ) -> Option<i64> {
+        (self.line_number_mode == DisplayLineNumbersMode::Absolute
+            && self.line_number_major_tick <= 0)
+            .then(|| {
+                self.initial_line_numbers(access, line_start, line_start)
+                    .display_number(self.line_number_mode, false, self.line_number_offset)
+            })
     }
 
     pub(crate) fn initial_line_numbers<B: LayoutBufferView>(

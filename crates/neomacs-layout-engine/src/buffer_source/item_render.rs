@@ -342,8 +342,14 @@ impl<'a> BufferSourceItemRenderRequest<'a> {
             append_geometry,
         );
 
-        let target_glyph_query = self.params.query_target.is_some()
-            && self.params.wrap_mode == crate::types::LineWrapMode::Truncate;
+        // Only a run holding the target has to stop inside its glyphs.
+        let target_glyph_query = self.params.wrap_mode == crate::types::LineWrapMode::Truncate
+            && self.params.query_target.is_some_and(|target| {
+                target.get() >= source_item.source_step_char().start_charpos()
+                    && source_item
+                        .source_end_charpos()
+                        .is_none_or(|end| target.get() < end)
+            });
         if !target_glyph_query
             && BufferSourceTextRunRenderRequest::admits_whole_run_render(&source_item)
         {

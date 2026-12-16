@@ -26,8 +26,9 @@ use neovm_core::tagged::collection_reads::CollectionReads;
 use std::collections::VecDeque;
 
 const MAX_VIEWPORTS: usize = 8;
-const MAX_ROWS: usize = 512;
-const MAX_GLYPHS: usize = 65_536;
+// Room for eight worker pages at the worker's own row limit.
+const MAX_ROWS: usize = 8 * crate::row_layout::worker::MAX_ROWS;
+const MAX_GLYPHS: usize = 131_072;
 
 struct PreparedViewport {
     frame: neovm_core::window::FrameId,
@@ -71,6 +72,13 @@ impl PreparedViewport {
             && self.window == window
             && self.dependencies_valid()
             && RetainedWindowKey::row_content_eligible(&self.retained.key, key)
+    }
+
+    /// Whether these rows may become a window's body. A worker page with line
+    /// numbers draws every line as if point were elsewhere, which is right for
+    /// rows beyond the body and wrong for the row point lands on.
+    fn may_replay_as_body(&self) -> bool {
+        !(self.computed && self.retained.key.display_line_numbers.enabled())
     }
 
     fn dependencies_valid(&self) -> bool {
@@ -356,6 +364,7 @@ impl PreparedViewports {
     )> {
         self.entries.iter().rev().find_map(|entry| {
             if !entry.complete_viewport
+                || !entry.may_replay_as_body()
                 || !entry.dependencies_valid()
                 || entry.frame != frame
                 || entry.window != window
@@ -396,6 +405,7 @@ impl PreparedViewports {
         }
         self.entries.iter().rev().find_map(|entry| {
             if !entry.dependencies_valid()
+                || !entry.may_replay_as_body()
                 || !entry.computed
                 || entry.frame != frame
                 || entry.window != window
@@ -617,6 +627,7 @@ impl PreparedViewports {
     )> {
         self.entries.iter().rev().find_map(|entry| {
             if !entry.dependencies_valid()
+                || !entry.may_replay_as_body()
                 || entry.frame != frame
                 || entry.window != window
                 || entry.retained.key.window_start >= key.window_start
@@ -690,6 +701,7 @@ impl PreparedViewports {
             next.get(&entry.window).is_some_and(|current| {
                 if entry.computed {
                     RetainedWindowKey::row_content_eligible(&entry.retained.key, &current.key)
+                        && entry.retained.same_line_number_field(current)
                 } else {
                     let delta = WindowDelta::between(&entry.retained.key, &current.key);
                     !delta.text_changed
@@ -737,6 +749,7 @@ impl PreparedViewports {
             if let Some(index) = self.entries.iter().position(|entry| {
                 entry.computed
                     && entry.complete_viewport
+                    && entry.may_replay_as_body()
                     && entry.frame == frame
                     && entry.window == window
                     && entry.retained.key.window_start == retained.key.window_start

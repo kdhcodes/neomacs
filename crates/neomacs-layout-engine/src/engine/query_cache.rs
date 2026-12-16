@@ -3,7 +3,9 @@
 use super::position_chrome::{PositionBodyPartition, PositionQueryPartition};
 use super::rows_lifetime::{CertifiedRowsHit, PublicationCandidate, StoredRows};
 use crate::buffer_source::render_attempt::QueryRowCoverage;
-use neovm_core::window::display::{WindowDisplayContextExt, layout_query_plists_are_current};
+use neovm_core::window::display::{
+    WindowDisplayContextExt, layout_query_plists_are_current, layout_query_source_is_fontified,
+};
 use neovm_core::{
     buffer::LispCharPos1,
     emacs_core::Context,
@@ -199,14 +201,11 @@ impl QueryCache {
         );
         let required_content_kind = scope.content_kind(backend);
         let buffer = frame_owner.find_window(window)?.buffer_id()?;
-        // Scalar symbol values are not captured collection reads. A hook
-        // installed after a callback-free prefix must run the full viewport,
-        // even when all of that prefix's geometry inputs still match.
-        if matches!(scope, WindowLayoutQueryScope::Position { .. })
-            && super::window_source_has_fontification_callbacks(evaluator, buffer.0)
-        {
-            return None;
-        }
+        // Scalar symbol values are not captured collection reads, so a hook
+        // installed after a callback-free walk leaves its inputs matching.
+        // Each Position entry must prove that its source cannot call one.
+        let fontification_callbacks =
+            super::window_source_has_fontification_callbacks(evaluator, buffer.0);
         let current = evaluator.window_display_snapshot_freshness(frame, window, buffer)?;
         let source = evaluator.buffer_manager().get(buffer)?;
         let source_point = source.point_lisp_char_pos();
@@ -324,15 +323,9 @@ impl QueryCache {
             }
             // A larger range does not certify arbitrary callbacks invoked
             // with a different fontification extent.
-            if entry.scope != scope {
-                let fontification = crate::neovm_bridge::visible_display_value(
-                    evaluator,
-                    buffer,
-                    crate::fixed_symbols::FONTIFICATION_FUNCTIONS.id(),
-                );
-                if fontification.is_some_and(|value| !value.is_nil()) {
-                    return None;
-                }
+            let position_query = matches!(scope, WindowLayoutQueryScope::Position { .. });
+            if entry.scope != scope && !position_query && fontification_callbacks {
+                return None;
             }
             // A native absent-property shortcut can avoid reading any cons.
             // Publishing that spine later makes the shortcut revocable even
@@ -348,6 +341,12 @@ impl QueryCache {
                 source_start,
                 query.end(),
             ) {
+                return None;
+            }
+            if position_query
+                && fontification_callbacks
+                && !layout_query_source_is_fontified(source, snapshot, source_start, query.end())
+            {
                 return None;
             }
             if let (

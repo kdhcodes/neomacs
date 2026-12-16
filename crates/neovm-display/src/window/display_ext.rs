@@ -3140,6 +3140,7 @@ impl DisplayFrameManagerExt for FrameManager {
             *vscroll = next_raw;
             *preserve = preserve_vscroll_p;
             if changed {
+                frame.preserve_chrome_heights_across_vscroll(window_id);
                 frame.remove_redisplay_snapshot(window_id);
             }
         }

@@ -11,6 +11,7 @@ fn geometry(width: f32) -> RowProgramGeometry {
         word_wrap: false,
         word_wrap_policy: Default::default(),
         fringe: None,
+        line_number_width: 0.0,
         width,
         text_origin: crate::display_row::geometry::DisplayRowTextAreaOrigin::row_local(),
         metrics: DisplayRowFallbackMetrics::from_default_face_extents(8.0, 16.0, 12.0),

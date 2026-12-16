@@ -586,10 +586,6 @@ fn classifier_rejects_window_policy_features() {
             ..plain_policy()
         },
         RowRouteWindowPolicy {
-            word_wrap: true,
-            ..plain_policy()
-        },
-        RowRouteWindowPolicy {
             show_trailing_whitespace: true,
             ..plain_policy()
         },
@@ -2607,8 +2603,8 @@ fn classifier_refuses_directional_formatting_chars() {
 }
 
 #[test]
-fn classifier_refuses_overwide_line_under_word_wrap() {
-    // Phase 2f rung 3 pin: WORD wrap stays refused whole. The pipeline's
+fn classifier_routes_only_fitting_lines_under_word_wrap() {
+    // An over-wide line stays refused whole under WORD wrap. The pipeline's
     // word-wrap machinery records a break candidate PER RENDERED CHAR while
     // the row is still filling (WordWrapRenderState::record_candidate: byte
     // and char position, the row's display-point count, the row's first/last
@@ -2641,7 +2637,18 @@ fn classifier_refuses_overwide_line_under_word_wrap() {
             policy
         ),
         RowAcquisitionRoute::BufferPipeline,
-        "word wrap keeps the whole row on the buffer pipeline"
+        "a line that may break at a word stays on the buffer pipeline"
+    );
+    assert_eq!(
+        classify_in_buffer(
+            &eval,
+            buf_id,
+            row_start(text.as_bytes(), 0, 0),
+            wide_fit(),
+            policy
+        ),
+        RowAcquisitionRoute::ItemRenderer,
+        "a line that ends inside the row has no break to choose"
     );
 }
 

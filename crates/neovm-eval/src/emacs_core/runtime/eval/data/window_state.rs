@@ -4452,6 +4452,15 @@ pub struct Frame {
     /// Lisp geometry reader cannot name the field. The publication guard
     /// allowlists each remaining reader as an exact item.
     pub(crate) redisplay_cache: HashMap<WindowId, std::sync::Arc<WindowDisplaySnapshot>>,
+    /// Chrome heights of windows whose completed output a vscroll change
+    /// dropped. GNU keeps `w->mode_line_height` and its siblings across that
+    /// change (src/window.c:8954-8978), so live geometry must not fall back to
+    /// an estimate before the next redisplay measures them again.
+    vscrolled_chrome_heights: HashMap<WindowId, MeasuredChromeHeights>,
+    /// Redisplay generation whose accepted output already fitted the echo area
+    /// exactly to its message. Showing, changing or clearing a message starts a
+    /// new generation, so a match means another exact fit would be a no-op.
+    pub(crate) echo_exact_fit_generation: Option<u64>,
     /// Measured viewport snapshot carried forward across consecutive scrolls
     /// when no redisplay has run between them (burst / key-repeat scrolling).
     /// Never substitutes for `redisplay_cache` (retained presentation / matrix);
@@ -5904,6 +5913,24 @@ impl PartialEq for WindowDisplaySnapshot {
     }
 }
 
+/// Mode, header and tab line heights one redisplay measured, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeasuredChromeHeights {
+    pub mode_line: i64,
+    pub header_line: i64,
+    pub tab_line: i64,
+}
+
+impl From<&WindowDisplaySnapshot> for MeasuredChromeHeights {
+    fn from(snapshot: &WindowDisplaySnapshot) -> Self {
+        Self {
+            mode_line: snapshot.mode_line_height,
+            header_line: snapshot.header_line_height,
+            tab_line: snapshot.tab_line_height,
+        }
+    }
+}
+
 impl Default for WindowDisplaySnapshot {
     fn default() -> Self {
         Self {
@@ -7331,6 +7358,22 @@ impl Frame {
         self.redisplay_cache.get(&id).map(|snapshot| &**snapshot)
     }
 
+    /// Last measured chrome heights for WINDOW-ID: its completed output, or
+    /// what that output measured before a vscroll change dropped it.
+    pub fn measured_chrome_heights(&self, id: WindowId) -> Option<MeasuredChromeHeights> {
+        self.redisplay_snapshot(id)
+            .map(MeasuredChromeHeights::from)
+            .or_else(|| self.vscrolled_chrome_heights.get(&id).copied())
+    }
+
+    /// Remember WINDOW-ID's chrome heights before a vscroll change drops its
+    /// completed output. Repeated changes keep the last measurement.
+    pub fn preserve_chrome_heights_across_vscroll(&mut self, id: WindowId) {
+        if let Some(heights) = self.measured_chrome_heights(id) {
+            self.vscrolled_chrome_heights.insert(id, heights);
+        }
+    }
+
     /// Shared handle to the latest completed redisplay output for WINDOW-ID.
     pub fn shared_redisplay_snapshot(&self, id: WindowId) -> Option<Arc<WindowDisplaySnapshot>> {
         self.redisplay_cache.get(&id).cloned()
@@ -7370,6 +7413,7 @@ impl Frame {
         entries: impl IntoIterator<Item = (WindowId, Arc<WindowDisplaySnapshot>)>,
     ) {
         self.redisplay_cache.clear();
+        self.vscrolled_chrome_heights.clear();
         self.redisplay_cache.extend(entries);
         self.scroll_carried_cache.clear();
     }
@@ -8834,6 +8878,8 @@ impl Frame {
             last_gui_resize_request_id: None,
             presentation_state: FramePresentationState::default(),
             redisplay_cache: HashMap::default(),
+            vscrolled_chrome_heights: HashMap::default(),
+            echo_exact_fit_generation: None,
             scroll_carried_cache: HashMap::default(),
             tty_posn_pool: None,
             tty_posn_pool_can_repartition: false,
@@ -9026,6 +9072,7 @@ impl Frame {
         }
         self.tree.invalidate_display_state();
         self.redisplay_cache.clear();
+        self.vscrolled_chrome_heights.clear();
         self.scroll_carried_cache.clear();
     }
 

@@ -75,7 +75,7 @@ impl RouteRefusal {
             RouteRefusal::HazardProp => RouteRefusalClass::HazardProp,
             RouteRefusal::PolicyHscroll
             | RouteRefusal::PolicySelectiveDisplay
-            | RouteRefusal::PolicyWordWrap
+            | RouteRefusal::WordWrapBreak { .. }
             | RouteRefusal::PolicyTrailingWhitespace
             | RouteRefusal::ScanNoFitFirstChar
             | RouteRefusal::ScanExactFill
@@ -121,7 +121,24 @@ pub(super) static ROUTE_STAT_ROUTED: std::sync::atomic::AtomicUsize =
 pub(super) static ROUTE_STAT_REFUSALS: [std::sync::atomic::AtomicUsize; RouteRefusalClass::COUNT] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; RouteRefusalClass::COUNT];
 
+#[cfg(test)]
+thread_local! {
+    /// Rows this thread offered to the whole-row route, for tests that must
+    /// not observe the process-wide counters of their neighbours.
+    pub(crate) static ROUTE_ATTEMPTS_ON_THREAD: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Rows the route rendered on this thread.
+    pub(crate) static ROWS_ROUTED_ON_THREAD: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Sends every row of this thread to the buffer pipeline, so a test can
+    /// compare routed rows with the canonical walk of the same text.
+    pub(crate) static DECLINE_ROUTES_ON_THREAD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn note_route_attempt() {
+    #[cfg(test)]
+    ROUTE_ATTEMPTS_ON_THREAD.with(|count| count.set(count.get() + 1));
     if route_stats_file().is_some() {
         ROUTE_STAT_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

@@ -584,7 +584,15 @@ impl Context {
                 observed,
             });
         }
-        if self.echo_area_resize_exact_pending {
+        // The command loop requests this fit after every command while a
+        // message shows. GNU `resize_echo_area_exactly` (src/xdisp.c:13241)
+        // redisplays only `if (resized_p)`, which a repeat never does.
+        if self.echo_area_resize_exact_pending
+            && self
+                .frames
+                .selected_frame()
+                .is_none_or(|frame| frame.echo_exact_fit_generation != Some(base_generation))
+        {
             return Err(Refusal::ExactEchoResizePending);
         }
         if self.displayed_buffer_changes_unacknowledged() {
@@ -2921,7 +2929,12 @@ impl RedisplayTransactionScope<'_> {
             if accepted_this_pass {
                 record_signature_at_exit = true;
                 self.eval.no_safe_handled_frame = None;
-                self.eval.echo_area_resize_exact_pending = false;
+                if std::mem::take(&mut self.eval.echo_area_resize_exact_pending) {
+                    let generation = self.eval.redisplay_generation();
+                    if let Some(frame) = self.eval.frames.selected_frame_mut() {
+                        frame.echo_exact_fit_generation = Some(generation);
+                    }
+                }
                 self.eval.gnu_redisplay_hooks.windows = PendingScope::None;
                 self.eval.gnu_redisplay_hooks.mode_lines = PendingScope::None;
             } else if let Some(frame) = self.eval.no_safe_handled_frame.take() {

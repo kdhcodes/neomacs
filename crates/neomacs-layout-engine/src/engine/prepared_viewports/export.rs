@@ -3,14 +3,21 @@
 use super::*;
 use neomacs_display_protocol::glyph_matrix::{GlyphMatrix, MatrixRow};
 use neomacs_display_protocol::scroll_coverage::{
-    CoveragePublicationId, ScrollCoverage, ScrollCoverageRenewal,
+    CoveragePublicationId, MAX_COVERAGE_ROWS, ScrollCoverage, ScrollCoverageRenewal,
 };
 use neomacs_display_protocol::{FrameDisplayState, GlyphRowRole, Rect};
 use neovm_core::window::{PresentedBodyRowSnapshot, WindowDisplaySnapshot};
 use std::rc::Rc;
 use std::sync::Arc;
 
-const MAX_COVERAGE_ROWS: usize = 192;
+/// Rows one surface carries for a body of `visible_rows`: the body and a page on
+/// each side, but never fewer than an ordinary window always had.
+fn coverage_row_limit(visible_rows: usize) -> usize {
+    const ORDINARY: usize = 192;
+    visible_rows
+        .saturating_mul(3)
+        .clamp(ORDINARY, MAX_COVERAGE_ROWS)
+}
 
 /// An isolated process can retain the old exporter as the paired cost control.
 /// The setting is immutable for that process, like the point-row controls.
@@ -186,6 +193,7 @@ impl PreparedViewports {
         template: &FrameDisplayState,
         arena: &FrameFaceArena,
         metrics: &mut Option<crate::font::metrics::FontMetricsService>,
+        stale: &[DisplayWindowId],
         window_policy: impl Fn(DisplayWindowId) -> (bool, bool),
     ) -> Result<
         (
@@ -203,6 +211,15 @@ impl PreparedViewports {
         let mut surfaces = Vec::new();
         let mut staged = Vec::with_capacity(windows.len());
         for window in windows {
+            if stale.contains(&window) {
+                staged.push(StagedAuxiliaryExport {
+                    window,
+                    backward_start: None,
+                    published: false,
+                    last_export: StagedAuxiliaryLastExport::Clear,
+                });
+                continue;
+            }
             let current = &retained[&window];
             let index = match self
                 .exports
@@ -566,7 +583,7 @@ impl PreparedViewports {
 
     /// Single source of truth for merging eligible prepared pages around
     /// `current`, validating face admission, resolving paragraph conflicts,
-    /// checking source adjacency, and enforcing `MAX_COVERAGE_ROWS`.
+    /// checking source adjacency, and enforcing `coverage_row_limit`.
     /// Shared by both `contiguous_headroom` (scheduling) and `export_window`.
     fn select_connected_rows<'a>(
         &'a self,
@@ -579,7 +596,10 @@ impl PreparedViewports {
         let entries: Vec<_> = self
             .entries
             .iter()
-            .filter(|entry| entry.export_eligible(frame, window, &current.key))
+            .filter(|entry| {
+                entry.export_eligible(frame, window, &current.key)
+                    && entry.retained.same_line_number_field(current)
+            })
             .collect();
         // Build an extra scroll surface only when it adds prepared content.
         // A current-only surface repeats resource and hit-index work on every
@@ -639,6 +659,18 @@ impl PreparedViewports {
             // Reject the whole conflicting continuation chain; rows after its
             // completed line boundary have independent layout context.
             for paragraph in prepared.split_inclusive(|(_, row)| !row.continued) {
+                // Point's line carries the current-line number face, also on
+                // its continuations, which a prepared page does not draw.
+                if current.key.display_line_numbers.enabled()
+                    && paragraph
+                        .first()
+                        .is_some_and(|(_, row)| row.start_charpos as i64 <= current.key.point)
+                    && paragraph
+                        .last()
+                        .is_some_and(|(_, row)| row.end_charpos as i64 >= current.key.point)
+                {
+                    continue;
+                }
                 let conflict = paragraph.iter().find(|(_, row)| {
                     // Different wrap origins need not share any row start.
                     // Reject interval overlaps too: otherwise inserting the
@@ -728,18 +760,19 @@ impl PreparedViewports {
         while end < all.len() && adjacent(end - 1, end) {
             end += 1;
         }
-        if end - begin > MAX_COVERAGE_ROWS {
+        let visible_rows = visible_end.checked_sub(anchor_index)?;
+        let limit = coverage_row_limit(visible_rows);
+        if end - begin > limit {
             // More prepared pages must not revoke an already usable surface.
             // Keep the complete visible body, divide spare rows around it,
             // then use any unfilled allowance on the available side.
-            let visible_rows = visible_end.checked_sub(anchor_index)?;
-            if visible_end > end || visible_rows > MAX_COVERAGE_ROWS {
+            if visible_end > end || visible_rows > limit {
                 return None;
             }
-            let above = (MAX_COVERAGE_ROWS - visible_rows) / 2;
+            let above = (limit - visible_rows) / 2;
             let first = anchor_index.saturating_sub(above).max(begin);
-            end = end.min(first + MAX_COVERAGE_ROWS);
-            begin = begin.max(end.saturating_sub(MAX_COVERAGE_ROWS));
+            end = end.min(first + limit);
+            begin = begin.max(end.saturating_sub(limit));
         }
         Some(SelectedCoverageRows {
             attempt,
@@ -753,7 +786,7 @@ impl PreparedViewports {
 
     /// Measure contiguous certified off-screen pixel headroom connected to
     /// `current` via `select_connected_rows`, matching `export_window`'s exact
-    /// face-admission, conflict, adjacency, and `MAX_COVERAGE_ROWS` rules.
+    /// face-admission, conflict, adjacency, and `coverage_row_limit` rules.
     pub(in crate::engine) fn contiguous_headroom(
         &self,
         frame: neovm_core::window::FrameId,

@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-pub(crate) const MAX_ROWS: usize = 64;
-pub(crate) const MAX_PROGRAMS: usize = 64;
-const MAX_BYTES: usize = 64 * 1024;
-const MAX_GLYPHS: usize = 16 * 1024;
-const MAX_ITEMS: usize = 4096;
+/// One page must hold a full-height window: a 1440 px tall display with 14 px
+/// lines shows about 100 rows. The storage limits scale with the row count.
+pub(crate) const MAX_ROWS: usize = 128;
+pub(crate) const MAX_PROGRAMS: usize = 128;
+const MAX_BYTES: usize = 128 * 1024;
+const MAX_GLYPHS: usize = 32 * 1024;
+const MAX_ITEMS: usize = 8192;
 pub(crate) const MAX_FONT_BYTES: usize = 64 * 1024;
 
 /// An opaque receipt. A caller must still validate its full layout key before

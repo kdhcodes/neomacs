@@ -476,3 +476,43 @@ fn tuple_field(tuple: &str, index: usize) -> &str {
         .nth(index)
         .unwrap_or("")
 }
+
+/// GNU `Fset_window_vscroll` (src/window.c:8931) leaves `w->mode_line_height`
+/// alone, so `CURRENT_MODE_LINE_HEIGHT` still answers the measured height.
+/// `pixel-scroll-precision` subtracts it right after moving the vscroll.
+#[test]
+fn set_window_vscroll_keeps_measured_chrome_heights() {
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
+    let buffer = ctx.edit.buffers.create_buffer("*vscroll-chrome*");
+    ctx.edit.buffers.set_current(buffer);
+    let frame_id = ctx
+        .frame_manager_mut()
+        .create_frame("vscroll-chrome", 800, 600, buffer);
+    let measured = {
+        let frame = ctx.frame_manager_mut().get_mut(frame_id).unwrap();
+        frame.set_window_system(Some(Value::symbol("neo")));
+        let measured = frame.char_height.round() as i64 + 7;
+        frame.commit_redisplay_cache_for_test(vec![crate::window::WindowDisplaySnapshot {
+            window_id: frame.selected_window,
+            mode_line_height: measured,
+            ..crate::window::WindowDisplaySnapshot::default()
+        }]);
+        measured
+    };
+    let heights = |ctx: &mut Context| {
+        (
+            super::builtin_window_mode_line_height(ctx, vec![]).unwrap(),
+            super::builtin_window_body_height(ctx, &[Value::NIL, Value::T]).unwrap(),
+        )
+    };
+    let before = heights(&mut ctx);
+    assert_eq!(before.0, Value::fixnum(measured));
+    for pixels in [3, 5] {
+        super::builtin_set_window_vscroll(
+            &mut ctx,
+            &[Value::NIL, Value::fixnum(pixels), Value::T, Value::T],
+        )
+        .unwrap();
+        assert_eq!(heights(&mut ctx), before, "vscroll {pixels}");
+    }
+}

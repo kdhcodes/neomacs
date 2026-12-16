@@ -37,9 +37,6 @@ pub(super) fn plan_plain_row_classified_with_glyphless<B: LayoutBufferView>(
     if policy.selective_display != 0 {
         return Err(RouteRefusal::PolicySelectiveDisplay);
     }
-    if policy.word_wrap {
-        return Err(RouteRefusal::PolicyWordWrap);
-    }
     if policy.show_trailing_whitespace {
         return Err(RouteRefusal::PolicyTrailingWhitespace);
     }
@@ -173,6 +170,16 @@ pub(super) fn plan_plain_row_classified_with_glyphless<B: LayoutBufferView>(
         &overlay_strings,
         policy.source_end,
     )?;
+
+    // Word wrap may move the break back to a saved candidate, which only the
+    // pipeline records. GNU restores `wrap_it` solely once a glyph does not
+    // fit (src/xdisp.c:10422-10451), so a line ending inside the row, checked
+    // again by the render's measured fit, never needs one.
+    if policy.word_wrap && scan.line_end != RoutedRowLineEnd::Newline {
+        return Err(RouteRefusal::WordWrapBreak {
+            through: row.charpos + scan.char_len as i64,
+        });
+    }
 
     // An anchor whose strings are not routable refuses only when the routed
     // coverage reaches it (inclusive of the end position, like the display

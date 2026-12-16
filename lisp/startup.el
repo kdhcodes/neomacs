@@ -37,7 +37,11 @@
 
 (defvar neomacs-compositor-scrolling t
   "Whether Neomacs may project certified text during native scrolling.
-Customized scroll commands continue through the ordinary evaluator path.")
+Customized scroll commands continue through the ordinary evaluator path.
+So does scrolling while `pre-command-hook' or `window-scroll-functions'
+holds a function Neomacs does not know.  Give such a function's symbol a
+non-nil `neomacs-scroll-safe' property to declare that it never scrolls,
+selects another window, replaces the command or resizes the window.")
 (defvar neomacs--startup-gc-ceiling-active nil
   "Non-nil while Neomacs bounds startup GC allocation intervals.")
 

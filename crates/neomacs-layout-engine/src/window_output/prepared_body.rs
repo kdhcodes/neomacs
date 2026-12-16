@@ -30,6 +30,7 @@ pub(crate) fn position_buffer_rows(
     window_bounds: neomacs_display_protocol::types::Rect,
     matrix_ncols: usize,
     paragraph_direction: crate::bidi::ParagraphDirection,
+    gutter: Option<&super::line_number_gutter::LineNumberGutter>,
     #[cfg(any(test, feature = "redisplay-test-policy"))]
     mode: neovm_core::window::PosnObjectExtentMode,
 ) -> Result<PreparedBody, RowProgramError> {
@@ -37,6 +38,14 @@ pub(crate) fn position_buffer_rows(
     #[cfg(any(test, feature = "redisplay-test-policy"))]
     {
         geometry.test_posn_object_extent_mode = Some(mode);
+    }
+    // The field precedes the text inside TEXT_AREA. Computed rows are relative
+    // to the text origin, which lies past it.
+    let gutter_px = gutter.map_or(0.0, |gutter| gutter.width_px());
+    let text_x = text_x + gutter_px;
+    if let Some(gutter) = gutter {
+        geometry.note_window_line_number_pixels(gutter_px);
+        geometry.note_window_line_number_cols(gutter.cols() as i64);
     }
     let mut glyph_rows = Vec::with_capacity(computed.len());
     let mut display_string_glyphs = Vec::new();
@@ -65,6 +74,10 @@ pub(crate) fn position_buffer_rows(
         let row_index = (text_row_base + index) as i64;
         let relative_y = (y - window_top).round() as i64;
         geometry.begin_current_row_progress(Some(index), row_index, 0, relative_y, 0);
+        if let Some(gutter) = gutter {
+            geometry.note_current_row_line_number_cols(gutter.cols());
+            gutter.decorate(start.get(), computed.continuation, &mut computed.row);
+        }
         geometry.note_row_walk_start(LispCharPos1::from_one_based_usize(start.get() + 1));
         if computed.slots.len() != computed.slot_heights.len()
             || computed.slots.len() != computed.slot_overlay_anchors.len()
@@ -144,9 +157,9 @@ pub(crate) fn position_buffer_rows(
         }
         geometry.update_current_row_progress(
             row_index,
-            computed.end.col() as i64,
+            (computed.end.col() + gutter.map_or(0, |gutter| gutter.cols())) as i64,
             relative_y,
-            computed.end.x_px().round() as i64,
+            (computed.end.x_px() + gutter_px).round() as i64,
         );
         // A complete physical line's last consumed character is its newline.
         match computed.end_kind {

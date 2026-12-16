@@ -717,7 +717,7 @@ fn auxiliary_refuses_conflicting_base_face_binding() {
 }
 
 #[test]
-fn own_late_chrome_base_refuses_auxiliary_and_withdraws_without_dropping_pages() {
+fn stale_window_is_excluded_from_auxiliary_without_holding_back_its_sibling() {
     let line = "agent shell body line\n";
     let (mut eval, frame, _, window) = incr_editing_frame(&line.repeat(200), 800, 600);
     let other_buffer = eval.buffer_manager_mut().create_buffer("aux-sibling-clean");
@@ -809,28 +809,43 @@ fn own_late_chrome_base_refuses_auxiliary_and_withdraws_without_dropping_pages()
             .has_computed(frame, sibling_owner)
     );
 
-    // Proof 3 (#832 original body evidence) must refuse the own-late-chrome
-    // base on `owner` without dropping the sibling's valid prepared pages!
-    let prep = engine.borrow_mut().prepare_auxiliary_scroll_coverage(&eval);
-    assert!(
-        matches!(
-            prep,
-            AuxiliaryPreparation::Refused(
-                AuxiliaryPublicationRefusal::WindowFreshnessChanged(refused_owner)
-            ) if refused_owner == owner
-        ),
-        "own-late-chrome base must refuse via exact original body freshness (#832)"
+    // Proof 3 (#832 original body evidence) excludes only the window whose own
+    // late chrome made its body stale.  The sibling's evidence is exact, and an
+    // ordinary redisplay of this same base exports it (asserted below), so a
+    // self-updating neighbour must not hold its pages back.
+    let prepared = match engine.borrow_mut().prepare_auxiliary_scroll_coverage(&eval) {
+        AuxiliaryPreparation::Ready(prepared) => prepared,
+        AuxiliaryPreparation::NoChange => panic!("expected sibling coverage, got NoChange"),
+        AuxiliaryPreparation::Refused(r) => {
+            panic!("a stale neighbour must not refuse the sibling, got Refused({r:?})")
+        }
+    };
+    assert_eq!(prepared.refusal_reason(), None);
+    let windows: Vec<_> = prepared
+        .update()
+        .surfaces
+        .iter()
+        .map(|surface| surface.coverage().content.window_id)
+        .collect();
+    assert_eq!(
+        windows,
+        vec![sibling_owner],
+        "only the window with exact original body freshness may publish"
     );
-    assert!(
-        engine
-            .borrow()
-            .prepared_viewports
-            .has_computed(frame, sibling_owner),
-        "refusing own-late-chrome base must NOT drop prepared pages"
-    );
+    engine
+        .borrow_mut()
+        .commit_auxiliary_scroll_coverage(prepared);
+    {
+        let eng = engine.borrow();
+        assert!(
+            eng.published_scroll_coverage(frame, sibling_owner)
+                .is_some()
+        );
+        assert!(eng.published_scroll_coverage(frame, owner).is_none());
+        assert!(eng.prepared_viewports.has_computed(frame, sibling_owner));
+    }
 
-    // Next real redisplay still sees those preserved pages and exports them
-    // cleanly for the sibling window.
+    // The ordinary path agrees about the sibling.
     eval.invalidate_redisplay();
     eval.redisplay().unwrap();
     assert!(
@@ -840,28 +855,23 @@ fn own_late_chrome_base_refuses_auxiliary_and_withdraws_without_dropping_pages()
             .is_some(),
         "next real redisplay exports preserved sibling pages"
     );
-    // Now that coverage IS published on the own-late-chrome base, a new
-    // auxiliary publication attempt must deliver an unconditional withdrawal
-    // while STILL keeping prepared pages intact!
+
+    // Once the sibling's own body is stale too, nothing on the base has exact
+    // evidence: withdraw everything, still without dropping prepared pages.
+    eval.eval_str(
+        r#"(overlay-put (make-overlay 1 2 (get-buffer "aux-sibling-clean")) 'face 'bold)"#,
+    )
+    .unwrap();
     engine
         .borrow_mut()
         .scroll_coverage
         .note_publication_pending();
     let withdrawal = match engine.borrow_mut().prepare_auxiliary_scroll_coverage(&eval) {
         AuxiliaryPreparation::Ready(prepared) => prepared,
-        AuxiliaryPreparation::NoChange => panic!("expected unconditional withdrawal, got NoChange"),
-        AuxiliaryPreparation::Refused(r) => {
-            panic!("expected withdrawal for published own-chrome-stale base, got Refused({r:?})")
-        }
+        AuxiliaryPreparation::NoChange => panic!("expected withdrawal, got NoChange"),
+        AuxiliaryPreparation::Refused(r) => panic!("expected withdrawal, got Refused({r:?})"),
     };
-    assert!(
-        withdrawal.is_withdrawal_only(),
-        "own-chrome-stale base withdrawal must carry zero surfaces"
-    );
-    assert_eq!(
-        withdrawal.refusal_reason(),
-        Some(AuxiliaryPublicationRefusal::WindowFreshnessChanged(owner))
-    );
+    assert!(withdrawal.is_withdrawal_only());
     engine
         .borrow_mut()
         .commit_auxiliary_scroll_coverage(withdrawal);
@@ -871,13 +881,6 @@ fn own_late_chrome_base_refuses_auxiliary_and_withdraws_without_dropping_pages()
             .published_scroll_coverage(frame, sibling_owner)
             .is_none(),
         "withdrawal must clear published coverage"
-    );
-    assert!(
-        engine
-            .borrow()
-            .prepared_viewports
-            .has_computed(frame, sibling_owner),
-        "withdrawal on own-chrome-stale base must NOT drop prepared pages"
     );
     eval.redisplay_fn = None;
 }
@@ -924,6 +927,40 @@ fn tty_physical_redraw_does_not_refuse_gui_auxiliary_publication() {
             .is_some(),
         "GUI auxiliary publication must commit despite pending TTY physical redraw"
     );
+}
+
+/// The command loop requests an exact echo-area fit after every command while a
+/// message shows. Once the accepted base was fitted exactly, repeating the
+/// request cannot resize anything (GNU `resize_echo_area_exactly` redisplays
+/// only `if (resized_p)`), so it must not hold back coverage.
+#[test]
+fn repeated_exact_echo_fit_does_not_refuse_auxiliary_publication() {
+    use neovm_core::emacs_core::eval::AuxiliaryRedisplayRefusal as Refusal;
+    let mut fix = AuxFixture::new(None);
+    let readiness = |fix: &AuxFixture| {
+        fix.eval
+            .auxiliary_redisplay_readiness(fix.eval.redisplay_generation())
+    };
+    let show = |fix: &mut AuxFixture, text: &str| {
+        fix.eval
+            .set_current_message(Some(neovm_core::heap_types::LispString::from_utf8(text)));
+    };
+
+    show(&mut fix, "Beginning of buffer");
+    fix.eval.redisplay().unwrap();
+    fix.eval.echo_area_resize_exact_pending = true;
+    assert_eq!(
+        readiness(&fix),
+        Err(Refusal::ExactEchoResizePending),
+        "the accepted base was not fitted exactly yet"
+    );
+
+    fix.eval.redisplay().unwrap();
+    fix.eval.echo_area_resize_exact_pending = true;
+    assert_eq!(readiness(&fix), Ok(()));
+
+    show(&mut fix, "another message");
+    assert_eq!(readiness(&fix), Err(Refusal::ExactEchoResizePending));
 }
 
 #[test]
@@ -1334,4 +1371,287 @@ fn auxiliary_only_window_does_not_renew_after_prepared_page_eviction() {
     );
     drop(eng);
     eval.redisplay_fn = None;
+}
+
+/// Prepare one worker page below the visible body of a fresh frame and publish
+/// it. Returns the visible body row count and the published coverage rows.
+fn publish_page_below_body(height: u32, setup_elisp: &str) -> (usize, usize) {
+    let (mut eval, frame, _, window) =
+        incr_editing_frame(&"ordinary code line\n".repeat(600), 800, height);
+    assert!(eval.frame_manager_mut().select_frame(frame));
+    eval.frame_manager_mut()
+        .get_mut(frame)
+        .unwrap()
+        .window_system = Some(Value::symbol("neomacs"));
+    eval.eval_str(setup_elisp).unwrap();
+    let engine = Rc::new(RefCell::new(
+        crate::font::metrics::test_catalog::layout_engine(),
+    ));
+    let painter = Rc::clone(&engine);
+    eval.redisplay_fn = Some(neovm_core::emacs_core::eval::redisplay_painting(
+        move |eval| {
+            let mut eng = painter.borrow_mut();
+            eng.layout_frame_rust(eval, frame);
+            activate_last_engine_presentation(eval, &eng, frame);
+        },
+    ));
+    eval.redisplay().expect("initial redisplay");
+    let mut engine = engine.borrow_mut();
+    let engine = &mut *engine;
+    let owner = DisplayWindowId::new(window.0 as i64);
+    let (visible, target) = {
+        let body: Vec<_> = engine.retained_window_matrices[&owner]
+            .matrix
+            .rows
+            .iter()
+            .filter(|row| row.enabled && row.role == GlyphRowRole::Text)
+            .collect();
+        (
+            body.len(),
+            neovm_core::buffer::CharPos0::new(body[body.len() - 2].start_charpos),
+        )
+    };
+    engine
+        .request_scroll_coverage(&eval, frame, window, target)
+        .expect("an ordinary code window must be capturable");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !engine
+        .scroll_coverage
+        .drain(&mut engine.prepared_viewports)
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline, "worker page timed out");
+        std::thread::yield_now();
+    }
+    let prepared = match engine.prepare_auxiliary_scroll_coverage(&eval) {
+        AuxiliaryPreparation::Ready(prepared) => prepared,
+        AuxiliaryPreparation::NoChange => panic!("expected coverage, got NoChange"),
+        AuxiliaryPreparation::Refused(r) => panic!("expected coverage, got Refused({r:?})"),
+    };
+    let rows = prepared.update().surfaces[0]
+        .coverage()
+        .content
+        .matrix
+        .rows
+        .len();
+    (visible, rows)
+}
+
+#[test]
+fn window_taller_than_64_rows_publishes_a_full_page_of_coverage() {
+    let (visible, covered) = publish_page_below_body(1600, "nil");
+    assert!(visible > 64, "fixture must be a tall window, got {visible}");
+    assert!(
+        covered >= visible * 2 - 4,
+        "one page below a {visible}-row body must publish, got {covered} rows"
+    );
+}
+
+#[test]
+fn indicate_empty_lines_does_not_disable_coverage_inside_the_buffer() {
+    let plain = publish_page_below_body(600, "nil");
+    let indicated = publish_page_below_body(600, "(setq indicate-empty-lines t)");
+    assert_eq!(
+        indicated, plain,
+        "the indicator only marks rows past the end of the buffer"
+    );
+}
+
+/// Publish coverage for a window with line numbers, then scroll so the
+/// prepared rows become visible and compare them with canonical layout.
+fn assert_numbered_coverage_matches_canonical(text: &str, setup_elisp: &str, first_line: usize) {
+    let (mut eval, frame, buffer, window) = incr_editing_frame(text, 800, 600);
+    assert!(eval.frame_manager_mut().select_frame(frame));
+    eval.frame_manager_mut()
+        .get_mut(frame)
+        .unwrap()
+        .window_system = Some(Value::symbol("neomacs"));
+    eval.eval_str("(setq display-line-numbers t display-line-numbers-width 3)")
+        .unwrap();
+    eval.eval_str(setup_elisp).unwrap();
+    let owner = DisplayWindowId::new(window.0 as i64);
+    let line_start = |line: usize| -> usize {
+        text.split_inclusive('\n')
+            .take(line)
+            .map(|line| line.chars().count())
+            .sum()
+    };
+    let scroll_to = |eval: &mut Context, line: usize| {
+        // Point sits on the third visible line, away from the compared rows.
+        scroll_window_to(
+            eval,
+            frame,
+            window,
+            buffer,
+            line_start(line) as i64 + 1,
+            line_start(line + 2),
+        );
+    };
+    scroll_to(&mut eval, first_line);
+    let mut engine = crate::font::metrics::test_catalog::layout_engine();
+    engine.layout_frame_rust(&mut eval, frame);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.maintain_scroll_coverage(&eval).is_some() {
+        assert!(Instant::now() < deadline, "coverage did not settle");
+        std::thread::yield_now();
+    }
+    engine.layout_frame_rust(&mut eval, frame);
+    let coverage = engine
+        .last_frame_display_state
+        .as_ref()
+        .unwrap()
+        .scroll_coverage
+        .iter()
+        .find(|coverage| coverage.content.window_id == owner)
+        .expect("a window with absolute line numbers must publish coverage")
+        .clone();
+    let body_rows = |engine: &LayoutEngine| {
+        engine.retained_window_matrices[&owner]
+            .matrix
+            .rows
+            .iter()
+            .filter(|row| row.enabled && row.role == GlyphRowRole::Text)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let visible_end = body_rows(&engine).last().unwrap().start_charpos;
+
+    scroll_to(&mut eval, first_line + 20);
+    let mut fresh = crate::font::metrics::test_catalog::layout_engine();
+    fresh.layout_frame_rust(&mut eval, frame);
+    let point = line_start(first_line + 22);
+    let mut compared = 0;
+    for canonical in body_rows(&fresh) {
+        if canonical.start_charpos <= visible_end || canonical.start_charpos == point {
+            continue;
+        }
+        let Some(prepared) = coverage
+            .content
+            .matrix
+            .rows
+            .iter()
+            .find(|row| row.start_charpos == canonical.start_charpos)
+        else {
+            continue;
+        };
+        let cells = |row: &neomacs_display_protocol::glyph_matrix::GlyphRow| {
+            row.glyphs[1]
+                .iter()
+                .map(|g| {
+                    (
+                        g.glyph_type.clone(),
+                        g.pixel_width,
+                        g.provenance,
+                        g.bidi_level,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            cells(prepared),
+            cells(&canonical),
+            "row {}",
+            canonical.start_charpos
+        );
+        assert_eq!(
+            (
+                prepared.height_px,
+                prepared.ascent_px,
+                prepared.end_charpos,
+                prepared.continued
+            ),
+            (
+                canonical.height_px,
+                canonical.ascent_px,
+                canonical.end_charpos,
+                canonical.continued
+            )
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= 6,
+        "only {compared} off-screen rows were compared"
+    );
+}
+
+#[test]
+fn absolute_line_numbers_are_prepared_for_off_screen_rows() {
+    assert_numbered_coverage_matches_canonical(
+        &"ordinary\tcode line with a tab\n".repeat(400),
+        "nil",
+        120,
+    );
+}
+
+#[test]
+fn line_numbers_with_wrapped_rows_leave_continuations_unnumbered() {
+    assert_numbered_coverage_matches_canonical(
+        &format!("{}\nshort\n", "wrapped code ".repeat(12)).repeat(200),
+        "(setq truncate-lines nil)",
+        120,
+    );
+}
+
+#[test]
+fn line_numbers_keep_rows_with_a_smaller_face_at_canonical_height() {
+    assert_numbered_coverage_matches_canonical(
+        &"ordinary code line\n".repeat(400),
+        "(let ((n 0) (i 1))
+           (while (< i (point-max))
+             (if (= 0 (% n 3))
+                 (put-text-property i (+ i 19) 'face '(:height 0.6)))
+             (setq i (+ i 19) n (1+ n))))",
+        120,
+    );
+}
+
+/// Starts of every capture made while scrolling down to the buffer's end.
+fn capture_starts_near_buffer_end(text: &str) -> Vec<usize> {
+    let (mut eval, frame, buffer, window) = incr_editing_frame(text, 800, 600);
+    eval.frame_manager_mut()
+        .get_mut(frame)
+        .unwrap()
+        .window_system = Some(Value::symbol("neomacs"));
+    let mut engine = crate::font::metrics::test_catalog::layout_engine();
+    let line = text.find('\n').unwrap() + 1;
+    let mut starts = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for first in 60..75 {
+        scroll_window_to(
+            &mut eval,
+            frame,
+            window,
+            buffer,
+            (first * line) as i64 + 1,
+            (first + 2) * line,
+        );
+        engine.layout_frame_rust(&mut eval, frame);
+        while engine.maintain_scroll_coverage(&eval).is_some() {
+            if let Some(start) = engine.scroll_coverage.pending_source_start_for_test() {
+                starts.push(start);
+            }
+            assert!(Instant::now() < deadline, "coverage did not settle");
+            std::thread::yield_now();
+        }
+    }
+    starts
+}
+
+#[test]
+fn unterminated_buffer_end_is_not_captured_again_on_every_scroll_step() {
+    let body = "ordinary line\n".repeat(90);
+    for text in [format!("{body}tail"), body.clone()] {
+        let starts = capture_starts_near_buffer_end(&text);
+        assert!(
+            !starts.is_empty(),
+            "the complete lines must still be captured"
+        );
+        assert!(
+            starts.iter().all(|start| *start < body.len()),
+            "no complete line starts at {}, yet it was captured {} times",
+            body.len(),
+            starts.iter().filter(|start| **start >= body.len()).count()
+        );
+    }
 }

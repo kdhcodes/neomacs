@@ -645,6 +645,182 @@ fn position_queries_preserve_wrap_overlay_hidden_and_partial_row_geometry() {
     }
 }
 
+/// Rows above a truncated target, and the target itself, sit exactly where a
+/// full viewport walk puts them. The target's own row is a prefix by design.
+#[test]
+fn truncated_position_queries_match_viewport_rows_above_the_target() {
+    use neovm_core::{buffer::LispCharPos1, window::WindowLayoutQueryScope};
+    for decoration in [
+        "(setq truncate-lines t)",
+        "(setq truncate-lines t) (put-text-property 4 8 'face '(:height 175)) (put-text-property 60 70 'face '(:height 175)) (put-text-property 90 92 'display '(raise 0.2))",
+        "(setq truncate-lines t buffer-invisibility-spec t) (put-text-property 15 100 'invisible t)",
+        "(setq truncate-lines t) (let ((o (make-overlay 5 60))) (overlay-put o 'before-string \"before\\nmore\\n\") (overlay-put o 'display \"replace\\nnext\"))",
+    ] {
+        let (mut eval, frame, window) = position_query_fixture(
+            &"ab\twords around the wrapping edge and more\n".repeat(100),
+            160,
+            150,
+        );
+        eval.eval_str(decoration).unwrap();
+        let full = WindowLayoutQueryEngine::new_without_font_metrics()
+            .query_window_layout(&mut eval, frame, window, WindowLayoutQueryScope::Viewport)
+            .unwrap()
+            .into_geometry()
+            .unwrap();
+        for target in (1..=300).chain([1000]).map(LispCharPos1::new) {
+            let prefix = WindowLayoutQueryEngine::new_without_font_metrics()
+                .query_window_layout(
+                    &mut eval,
+                    frame,
+                    window,
+                    WindowLayoutQueryScope::Position { target },
+                )
+                .unwrap()
+                .into_geometry()
+                .unwrap();
+            let actual = prefix.point_for_buffer_pos(target);
+            let expected = full.point_for_buffer_pos(target);
+            let place = |point: &neovm_core::window::DisplayPointSnapshot| {
+                (point.buffer_pos, point.row, point.col, point.x, point.y)
+            };
+            assert_eq!(
+                actual.as_ref().map(place),
+                expected.as_ref().map(place),
+                "target={target:?}, {decoration}"
+            );
+            let above = expected.map_or(full.rows.len(), |point| {
+                full.rows
+                    .iter()
+                    .take_while(|row| row.row < point.row)
+                    .count()
+            });
+            assert_eq!(
+                prefix.rows.get(..above),
+                full.rows.get(..above),
+                "target={target:?}, {decoration}"
+            );
+        }
+    }
+}
+
+/// Only the physical line holding the target needs a stop inside its glyphs.
+/// Scrolling up asks about a point below the viewport, which no visible row
+/// holds, so that query must keep the whole-row route of a plain viewport walk.
+#[test]
+fn truncated_position_queries_route_every_row_that_cannot_hold_the_target() {
+    use crate::buffer_source::row_route::ROUTE_ATTEMPTS_ON_THREAD;
+    use neovm_core::{buffer::LispCharPos1, window::WindowLayoutQueryScope};
+    let (mut eval, frame, window) = position_query_fixture(&"ordinary row\n".repeat(100), 400, 240);
+    eval.eval_str("(setq truncate-lines t) (goto-char 1000)")
+        .unwrap();
+    let mut routed = |scope| {
+        ROUTE_ATTEMPTS_ON_THREAD.with(|count| count.set(0));
+        WindowLayoutQueryEngine::new_without_font_metrics()
+            .query_window_layout(&mut eval, frame, window, scope)
+            .unwrap();
+        ROUTE_ATTEMPTS_ON_THREAD.with(std::cell::Cell::get)
+    };
+    let viewport = routed(WindowLayoutQueryScope::Viewport);
+    assert!(viewport > 5, "fixture routes only {viewport} rows");
+    let below = WindowLayoutQueryScope::Position {
+        target: LispCharPos1::new(1000),
+    };
+    assert_eq!(routed(below), viewport);
+    // The target is on the sixth row, which must not route. Each row above it
+    // is offered twice: at its text and again at its newline.
+    let inside = WindowLayoutQueryScope::Position {
+        target: LispCharPos1::new(70),
+    };
+    assert_eq!(routed(inside), 10);
+}
+
+/// Word wrap only matters to a line that reaches the right edge. GNU
+/// `move_it_in_display_line_to` (src/xdisp.c) consults its saved wrap point
+/// once a glyph does not fit, so shorter lines keep the whole-row route.
+#[test]
+fn word_wrap_keeps_the_whole_row_route_for_lines_that_fit() {
+    use crate::buffer_source::row_route::{ROUTE_ATTEMPTS_ON_THREAD, ROWS_ROUTED_ON_THREAD};
+    use neovm_core::window::WindowLayoutQueryScope;
+    let walk = |text: &str, word_wrap: &str| {
+        let (mut eval, frame, window) = position_query_fixture(text, 400, 240);
+        eval.eval_str(&format!(
+            "(setq truncate-lines nil word-wrap {word_wrap}) (goto-char (point-max))"
+        ))
+        .unwrap();
+        ROUTE_ATTEMPTS_ON_THREAD.with(|count| count.set(0));
+        ROWS_ROUTED_ON_THREAD.with(|count| count.set(0));
+        WindowLayoutQueryEngine::new_without_font_metrics()
+            .query_window_layout(&mut eval, frame, window, WindowLayoutQueryScope::Viewport)
+            .unwrap();
+        (
+            ROUTE_ATTEMPTS_ON_THREAD.with(std::cell::Cell::get),
+            ROWS_ROUTED_ON_THREAD.with(std::cell::Cell::get),
+        )
+    };
+    let short = "an ordinary row\n".repeat(100);
+    let (_, plain) = walk(&short, "nil");
+    assert!(plain > 5, "fixture routes only {plain} rows");
+    assert_eq!(walk(&short, "t").1, plain);
+    // A line that does wrap is classified a few times, not once per char.
+    let long = format!("{}\n", "several words that wrap ".repeat(12)).repeat(20);
+    let (attempts, _) = walk(&long, "t");
+    assert!(
+        attempts < 60,
+        "wrapped lines were classified {attempts} times"
+    );
+}
+
+#[test]
+fn word_wrapped_rows_match_the_canonical_walk() {
+    use crate::buffer_source::row_route::DECLINE_ROUTES_ON_THREAD;
+    use neovm_core::{buffer::LispCharPos1, window::WindowLayoutQueryScope};
+    let text = "short row\n\tint x = 1; // tab\n\nwords that run past the edge of this narrow window twice over and end here\nunbrokenunbrokenunbrokenunbrokenunbroken\nfills exactly 18 c\nfills exactly 19 ch\nfills exactly 20 chr\nfills exactly 21 char\ntrailing spaces             \ncafe\u{301} \u{4f60}\u{597d} end\n"
+        .repeat(4);
+    for decoration in [
+        "nil",
+        "(progn (put-text-property 4 8 'face '(:height 175)) (put-text-property 60 70 'face 'bold) (put-text-property 90 92 'display '(raise 0.2)))",
+        "(progn (setq buffer-invisibility-spec t) (put-text-property 15 24 'invisible t) (put-text-property 40 55 'invisible t))",
+        "(let ((o (make-overlay 5 9)) (p (make-overlay 33 60))) (overlay-put o 'before-string \"a b \") (overlay-put p 'display \"new text\") (overlay-put o 'face 'bold))",
+        "(setq wrap-prefix \"> \" line-prefix \"| \")",
+        "(setq display-line-numbers t)",
+    ] {
+        for width in [80, 160, 168, 232] {
+            let (mut eval, frame, window) = position_query_fixture(&text, width, 480);
+            eval.eval_str("(setq truncate-lines nil word-wrap t) (goto-char (point-max))")
+                .unwrap();
+            eval.eval_str(decoration).unwrap();
+            let mut layout = |scope, declined| {
+                DECLINE_ROUTES_ON_THREAD.with(|flag| flag.set(declined));
+                let geometry = WindowLayoutQueryEngine::new_without_font_metrics()
+                    .query_window_layout(&mut eval, frame, window, scope)
+                    .unwrap()
+                    .into_geometry()
+                    .unwrap();
+                DECLINE_ROUTES_ON_THREAD.with(|flag| flag.set(false));
+                let points = (1..=text.chars().count() as i64)
+                    .map(|position| geometry.point_for_buffer_pos(LispCharPos1::new(position)))
+                    .collect::<Vec<_>>();
+                (geometry.rows.clone(), points)
+            };
+            for scope in [
+                WindowLayoutQueryScope::Viewport,
+                WindowLayoutQueryScope::Position {
+                    target: LispCharPos1::new(45),
+                },
+                WindowLayoutQueryScope::Position {
+                    target: LispCharPos1::new(230),
+                },
+            ] {
+                let (rows, points) = layout(scope, false);
+                let (expected_rows, expected_points) = layout(scope, true);
+                let context = format!("{scope:?} width={width} {decoration}");
+                assert_eq!(rows, expected_rows, "{context}");
+                assert_eq!(points, expected_points, "{context}");
+            }
+        }
+    }
+}
+
 #[test]
 fn position_queries_preserve_end_of_buffer_insertion_rows() {
     use neovm_core::{buffer::LispCharPos1, window::WindowLayoutQueryScope};
@@ -702,6 +878,106 @@ fn position_query_in_fontified_font_lock_buffer_stops_after_target_row() {
     assert_eq!(
         rows, 1,
         "GNU pos_visible_p (src/xdisp.c:1773) stops after target's row even with fontification-functions set; got {rows} rows"
+    );
+}
+
+/// Scrolling up asks `pos-visible-in-window-p` about two positions near the
+/// bottom of one viewport. GNU `handle_fontified_prop` (src/xdisp.c:4667) calls
+/// `fontification-functions` only where `fontified` is nil, so a fully
+/// fontified walk is as reusable as one in a buffer without font-lock.
+#[test]
+fn position_queries_reuse_fontified_rows_while_fontification_functions_are_set() {
+    use crate::engine::viewport_retry_depth_probe as probe;
+    use neovm_core::{buffer::LispCharPos1, window::WindowLayoutQueryScope};
+    let (mut eval, frame, window) = position_query_fixture(&"ordinary row\n".repeat(100), 400, 240);
+    eval.eval_str(
+        r#"(goto-char 1000) (set-window-vscroll nil 2 t t)
+           (put-text-property (point-min) (point-max) 'fontified t)
+           (setq position-fontify-calls 0 fontification-functions
+                 (list (lambda (start)
+                         (setq position-fontify-calls (1+ position-fontify-calls))
+                         (put-text-property start (point-max) 'fontified t))))"#,
+    )
+    .unwrap();
+    let mut query = WindowLayoutQueryEngine::new_without_font_metrics();
+    query
+        .query_window_layout(
+            &mut eval,
+            frame,
+            window,
+            WindowLayoutQueryScope::Position {
+                target: LispCharPos1::new(60),
+            },
+        )
+        .unwrap();
+    for pixels in [2, 3, 7] {
+        eval.eval_str(&format!("(set-window-vscroll nil {pixels} t t)"))
+            .unwrap();
+        for position in [60, 39, 14] {
+            let target = LispCharPos1::new(position);
+            let scope = WindowLayoutQueryScope::Position { target };
+            probe::reset();
+            let actual = query
+                .query_window_layout(&mut eval, frame, window, scope)
+                .unwrap();
+            assert_eq!(
+                probe::max_depth(),
+                0,
+                "fontified rows were walked again at {position}, vscroll {pixels}"
+            );
+            let expected = WindowLayoutQueryEngine::new_without_font_metrics()
+                .query_window_layout(&mut eval, frame, window, scope)
+                .unwrap();
+            let (actual, expected) = (actual.geometry().unwrap(), expected.geometry().unwrap());
+            let point = expected.point_for_buffer_pos(target).unwrap();
+            assert_eq!(actual.point_for_buffer_pos(target), Some(point.clone()));
+            assert_eq!(
+                actual.row_metrics(point.row),
+                expected.row_metrics(point.row)
+            );
+        }
+    }
+    assert_eq!(
+        eval.eval_str("position-fontify-calls").unwrap(),
+        Value::fixnum(0)
+    );
+}
+
+/// One unfontified character inside the walked rows makes GNU call the hook,
+/// so the retained rows cannot answer, even for an earlier target.
+#[test]
+fn position_queries_walk_again_when_retained_rows_lose_fontification() {
+    use crate::engine::viewport_retry_depth_probe as probe;
+    use neovm_core::{buffer::LispCharPos1, window::WindowLayoutQueryScope};
+    let (mut eval, frame, window) = position_query_fixture(&"ordinary row\n".repeat(100), 400, 240);
+    eval.eval_str(
+        r#"(goto-char 1000)
+           (put-text-property (point-min) (point-max) 'fontified t)
+           (setq position-fontify-calls nil fontification-functions
+                 (list (lambda (start)
+                         (setq position-fontify-calls (cons start position-fontify-calls))
+                         (put-text-property start (point-max) 'fontified t))))"#,
+    )
+    .unwrap();
+    let scope = WindowLayoutQueryScope::Position {
+        target: LispCharPos1::new(60),
+    };
+    let mut query = WindowLayoutQueryEngine::new_without_font_metrics();
+    query
+        .query_window_layout(&mut eval, frame, window, scope)
+        .unwrap();
+    eval.eval_str("(put-text-property 20 21 'fontified nil)")
+        .unwrap();
+    probe::reset();
+    query
+        .query_window_layout(&mut eval, frame, window, scope)
+        .unwrap();
+    assert!(probe::max_depth() > 0, "unfontified rows were reused");
+    assert!(
+        !eval
+            .eval_str("(memq 20 position-fontify-calls)")
+            .unwrap()
+            .is_nil()
     );
 }
 

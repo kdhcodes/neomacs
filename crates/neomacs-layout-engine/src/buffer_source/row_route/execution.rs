@@ -12,6 +12,20 @@ use crate::display_row::walk_state::{
 };
 use neomacs_display_protocol::glyph_matrix::GlyphRow;
 
+/// Whether TARGET can lie between CHARPOS, which starts at BYTE_IDX in TEXT,
+/// and the newline ending that physical line, inclusive. A character is at
+/// least one byte, so the byte distance bounds the character distance and a
+/// multibyte line can only answer yes too often. A line whose newline lies
+/// outside TEXT may hold any later target.
+fn physical_line_may_hold(text: &[u8], byte_idx: usize, charpos: i64, target: i64) -> bool {
+    let Ok(ahead) = usize::try_from(target.saturating_sub(charpos)) else {
+        return false;
+    };
+    text.get(byte_idx..)
+        .and_then(|rest| rest.iter().position(|byte| *byte == b'\n'))
+        .is_none_or(|newline| ahead <= newline)
+}
+
 /// Everything a routed row acquisition reads that does not change during the
 /// walk, bundled because the render loop passes exactly these four together on
 /// every attempt.
@@ -205,8 +219,9 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
     /// replicated (per-segment face checkpoint via `resolve_at_checkpoint`,
     /// active-face row-extend scope, resolved-face memo) or provably idle
     /// for a classified row: cursor capture (point excluded),
-    /// trailing-whitespace tracking and word-wrap candidates (both disabled
-    /// by the classifier), overlay-string splits (no intersecting overlay
+    /// trailing-whitespace tracking (disabled by the classifier), word-wrap
+    /// candidates (a line ending inside its row has no use for one),
+    /// overlay-string splits (no intersecting overlay
     /// carries a before/after-string — the classifier's overlay allow-list
     /// admits only face-affecting properties).
     pub(crate) fn try_render_plain_row_via_item_renderer<B: LayoutBufferView>(
@@ -229,10 +244,24 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
         } = request;
         let buffer = face_resolution_context.buffer();
 
+        #[cfg(test)]
+        if DECLINE_ROUTES_ON_THREAD.with(std::cell::Cell::get) {
+            return PlainRowRouteOutcome::NotRouted;
+        }
+
         // The whole-row route cannot certify a stop inside an ordinary
         // glyph. Let the canonical element arm capture a truncated query's
-        // target before it reads the physical line's invisible tail.
-        if params.query_target.is_some() && params.wrap_mode == crate::types::LineWrapMode::Truncate
+        // target before it reads the physical line's invisible tail. Rows
+        // whose physical line cannot hold the target have no such stop.
+        if params.wrap_mode == crate::types::LineWrapMode::Truncate
+            && params.query_target.is_some_and(|target| {
+                physical_line_may_hold(
+                    text,
+                    self.progress.byte_idx(),
+                    self.progress.charpos(),
+                    target.get(),
+                )
+            })
         {
             return PlainRowRouteOutcome::NotRouted;
         }
@@ -298,6 +327,9 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
             {
                 Ok(plan) => plan,
                 Err(reason) => {
+                    if let RouteRefusal::WordWrapBreak { through } = reason {
+                        route_refusals.refuse_through(row.charpos, through);
+                    }
                     if reason == RouteRefusal::PointInRow {
                         // Point is on this line at or after the start position, so
                         // every start position from here through point refuses the
@@ -1012,6 +1044,11 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
             #[cfg(test)]
             ROUTE_REWIND_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             note_route_refusal(RouteRefusal::CommitRefused);
+            if policy.word_wrap {
+                // The measured line reaches the edge, so it may break at a
+                // word. Each later start on it would render and rewind again.
+                route_refusals.refuse_through(row.charpos, line_end.get() as i64);
+            }
             return PlainRowRouteOutcome::NotRouted;
         }
         // The row routed: its cache entries were earned and stay.
@@ -1021,6 +1058,8 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
         self.progress
             .set_byte_idx(row.byte_idx + plan.line_byte_len());
         note_routed_row(&plan, policy.wrap_mode, mid_line_start);
+        #[cfg(test)]
+        ROWS_ROUTED_ON_THREAD.with(|count| count.set(count.get() + 1));
         PlainRowRouteOutcome::Rendered
     }
 }

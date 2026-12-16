@@ -17,6 +17,7 @@ use crate::row_layout::program::{
 };
 use crate::row_layout::worker::{RowJobTicket, RowWorker};
 use crate::string_property_snapshot::StringSourceRootScope;
+use crate::window_output::line_number_gutter::LineNumberGutter;
 use crate::window_output::prepared_body::position_buffer_rows;
 use neovm_core::buffer::CharPos0;
 use neovm_core::tagged::collection_reads::{self, CollectionReads};
@@ -80,6 +81,7 @@ struct Admission {
     faces: PreparedFaceSnapshot,
     row_base: usize,
     bridge_end: Option<CharPos0>,
+    gutter: Option<LineNumberGutter>,
 }
 
 struct Capture {
@@ -102,6 +104,7 @@ struct Capture {
     programs: Vec<RowProgram>,
     font_snapshots: crate::row_layout::font_measurement::FontSnapshotOwner,
     fringe: Option<crate::buffer_source::fringe_arrows::TruncationContinuationFringeRequest>,
+    gutter: Option<LineNumberGutter>,
 }
 
 pub(super) struct WindowCoverage {
@@ -343,6 +346,7 @@ impl ScrollCoverage {
             regions.outer,
             admission.retained.matrix.ncols,
             admission.retained.key.bidi_paragraph_directions.text,
+            admission.gutter.as_ref(),
             #[cfg(any(test, feature = "redisplay-test-policy"))]
             admission
                 .retained
@@ -776,6 +780,18 @@ impl LayoutEngine {
             // coverage already reaches past the viewport; otherwise use a
             // two-row overlap matching page movement and wheel motions.
             if need_forward {
+                // Only complete physical lines become prepared rows. The text
+                // after the buffer's last newline never does, so requesting it
+                // would fail and be requested again by every later motion.
+                let buffer_end = buffer.point_max_emacs_byte_pos().get();
+                let starts_complete_line = |start: CharPos0| {
+                    let byte = buffer.char_pos_to_emacs_byte_pos_clamped(start).get();
+                    buffer_end.saturating_sub(byte) > 8192
+                        || (byte..buffer_end).any(|byte| {
+                            buffer.emacs_byte_at_pos(neovm_core::buffer::EmacsBytePos::new(byte))
+                                == Some(b'\n')
+                        })
+                };
                 let resolve_physical_start = |candidate: CharPos0| -> Option<CharPos0> {
                     if candidate <= start {
                         return None;
@@ -824,6 +840,7 @@ impl LayoutEngine {
                         .find_map(resolve_physical_start)
                     && !targets.contains(&physical_start)
                     && !in_flight_start(physical_start)
+                    && starts_complete_line(physical_start)
                 {
                     targets.push(physical_start);
                     forward_target = Some(physical_start);
@@ -1070,14 +1087,23 @@ impl LayoutEngine {
         if key.hscroll != 0
             || key.selective_display != 0
             || key.show_trailing_whitespace
-            || key.display_line_numbers != crate::types::DisplayLineNumbersMode::Off
             || !key.line_prefix.is_empty()
             || !key.wrap_prefix.is_empty()
-            || key.indicate_empty_lines != 0
             || key.display_table != Default::default()
         {
             return Err(RowProgramError::Unsupported);
         }
+        let gutter = match key.display_line_numbers {
+            crate::types::DisplayLineNumbersMode::Off => None,
+            crate::types::DisplayLineNumbersMode::Absolute => Some(
+                LineNumberGutter::from_presented(retained).ok_or(RowProgramError::Unsupported)?,
+            ),
+            // Every number follows point, so no row can be prepared ahead.
+            crate::types::DisplayLineNumbersMode::Relative
+            | crate::types::DisplayLineNumbersMode::Visual => {
+                return Err(RowProgramError::Unsupported);
+            }
+        };
         let row_base = retained
             .matrix
             .rows
@@ -1088,8 +1114,14 @@ impl LayoutEngine {
         // incremental walks. Their allocation is not the visible row count.
         // Match the canonical window's row capacity, including its partially
         // visible frontier. Measured rows can stop earlier at the pixel bottom.
+        // `indicate-empty-lines` is no obstacle: it marks rows past the end of
+        // the buffer, and captured rows always carry buffer source.
         let needed = (retained.display_snapshot.regions.text_body.height / key.char_height).ceil();
-        if !needed.is_finite() || needed < 1.0 || needed > 64.0 || row_base > 64 {
+        if !needed.is_finite()
+            || needed < 1.0
+            || needed > crate::row_layout::worker::MAX_ROWS as f32
+            || row_base > 64
+        {
             return Err(RowProgramError::Budget);
         }
         let row_count = needed as usize;
@@ -1124,6 +1156,11 @@ impl LayoutEngine {
                 mode_line_height: snapshot.mode_line_height,
                 header_line_height: snapshot.header_line_height,
                 tab_line_height: snapshot.tab_line_height,
+                line_number_cols: snapshot.line_number_cols,
+                line_number_pixel_width: gutter
+                    .as_ref()
+                    .map_or(0, |gutter| gutter.width_px().round() as i64),
+                line_number_row_capacity: snapshot.line_number_row_capacity,
                 ..Default::default()
             }),
             presented_cursor: None,
@@ -1162,6 +1199,7 @@ impl LayoutEngine {
             programs: Vec::with_capacity(row_count),
             font_snapshots: Default::default(),
             fringe: None,
+            gutter,
         });
         Ok(())
     }
@@ -1325,6 +1363,7 @@ impl LayoutEngine {
                     faces: faces.clone(),
                     row_base: capture.row_base,
                     bridge_end: capture.stop_at_source,
+                    gutter: capture.gutter.clone(),
                 });
                 capture.next_preview_programs = Some(capture.programs.len().saturating_mul(2));
             }
@@ -1345,6 +1384,7 @@ impl LayoutEngine {
             faces,
             row_base: capture.row_base,
             bridge_end: capture.stop_at_source,
+            gutter: capture.gutter,
         });
         Ok(false)
     }
@@ -1487,6 +1527,29 @@ impl LayoutEngine {
             metrics,
             Default::default(),
         );
+        if let Some(gutter) = capture.gutter.as_mut()
+            && capture.programs.last().is_none_or(RowProgram::is_complete)
+        {
+            let start = capture.position.get();
+            let access = crate::neovm_bridge::RustBufferAccess::new(&view);
+            let byte = access.charpos_to_bytepos(start as i64);
+            // A page may begin inside a wrapped line; that row is unnumbered.
+            let begins_line = byte <= access.begv()
+                || buffer
+                    .emacs_byte_at_pos(neovm_core::buffer::EmacsBytePos::new(byte as usize - 1))
+                    == Some(b'\n');
+            if begins_line {
+                let number = crate::buffer_source::window_geometry::BufferWindowLocalDisplayPolicy::for_line_number_mode(
+                    &view,
+                    key.display_line_numbers,
+                )
+                .absolute_line_number(&access, start as i64)
+                .ok_or(RowProgramError::Unsupported)?;
+                if !gutter.number_line(start, number) {
+                    return Err(RowProgramError::Unsupported);
+                }
+            }
+        }
         let display_string_source_base = capture.display_strings.len() as u64 + 1;
         let captured = capture_source_fragment(
             buffer_id,
@@ -1559,6 +1622,37 @@ impl LayoutEngine {
                 .import_face(rendered)
                 .map_err(|_| RowProgramError::Unsupported)?;
         }
+        if let Some(gutter) = capture.gutter.as_mut()
+            && !gutter.has_extents()
+        {
+            let face = crate::display_row::face_environment::FrameFaces::new(&resolver)
+                .for_window(&view)
+                .resolve_named_face("line-number");
+            let id = stable_face_id_for_resolved(&mut capture.attempt, &face);
+            // The presented field must be the plain line-number face, and that
+            // face must already belong to this frame.
+            if id != gutter.face_id() {
+                return Err(RowProgramError::Unsupported);
+            }
+            let arena = self
+                .frame_face_arenas
+                .get(&frame)
+                .ok_or(RowProgramError::Unsupported)?;
+            capture
+                .attempt
+                .admit_prepared([id], &arena.prepared_snapshot(), arena)
+                .map_err(|_| RowProgramError::Unsupported)?;
+            let metrics = realizer
+                .realize_face(
+                    id,
+                    &face,
+                    metrics.char_width(),
+                    metrics.ascent(),
+                    metrics.row_height(),
+                )
+                .metrics;
+            gutter.set_extents(metrics.line_height_px(), metrics.ascent_px());
+        }
         // Resolve once per capture; the read certificate protects this policy
         // across idle steps, and the reserved face namespace survives them.
         if capture.programs.is_empty() {
@@ -1592,6 +1686,11 @@ impl LayoutEngine {
                 0, fringe_id,
             );
         }
+        let gutter_px = capture
+            .gutter
+            .as_ref()
+            .map_or(0.0, LineNumberGutter::width_px);
+        let text_x = key.partition.text_body().x + gutter_px;
         let geometry = RowProgramGeometry {
             inherited_line_spacing: key.extra_line_spacing,
             overline_margin: key.overline_margin,
@@ -1599,14 +1698,13 @@ impl LayoutEngine {
             word_wrap: key.word_wrap,
             word_wrap_policy: key.word_wrap_policy.clone(),
             fringe: capture.fringe.clone(),
-            width: key.partition.text_body().width,
-            text_origin: crate::display_row::geometry::DisplayRowTextAreaOrigin::at_frame_x(
-                key.partition.text_body().x,
-            )
-            .map_err(|_| RowProgramError::Unsupported)?,
+            line_number_width: gutter_px,
+            width: key.partition.text_body().width - gutter_px,
+            text_origin: crate::display_row::geometry::DisplayRowTextAreaOrigin::at_frame_x(text_x)
+                .map_err(|_| RowProgramError::Unsupported)?,
             metrics,
             tabs: crate::display_row::builder::DisplayTabPolicy::from_origin_and_tab_width(
-                key.partition.text_body().x,
+                text_x,
                 key.tab_width,
             ),
             base_face: base_id,

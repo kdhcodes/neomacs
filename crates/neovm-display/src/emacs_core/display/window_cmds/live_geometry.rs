@@ -467,11 +467,11 @@ pub(super) fn chrome_height_pixels(
     // A missing/zero recorded height is not evidence that a requested line
     // is absent. GNU estimates its height until redisplay measures it.
     let measured = frame
-        .redisplay_snapshot(wid)
-        .map(|snapshot| match line {
-            WindowChromeLine::ModeLine => snapshot.mode_line_height,
-            WindowChromeLine::HeaderLine => snapshot.header_line_height,
-            WindowChromeLine::TabLine => snapshot.tab_line_height,
+        .measured_chrome_heights(wid)
+        .map(|measured| match line {
+            WindowChromeLine::ModeLine => measured.mode_line,
+            WindowChromeLine::HeaderLine => measured.header_line,
+            WindowChromeLine::TabLine => measured.tab_line,
         })
         .filter(|height| *height > 0);
     Ok(measured.unwrap_or(frame.char_height.max(1.0) as i64))

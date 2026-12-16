@@ -443,6 +443,11 @@ impl LayoutEngine {
             .map_err(Refusal::EvaluatorRedisplay)?;
 
         // Proof 3: Exact original body freshness per window (#832) + topology.
+        // Topology belongs to the whole base. Freshness is evidence about one
+        // window's own rows, so a window without it is left out of the snapshot
+        // (which withdraws its coverage) while its siblings keep theirs, as the
+        // ordinary export of the same base does.
+        let mut stale = Vec::new();
         let mut live_windows = frame.window_list();
         live_windows.retain(|window| frame.minibuffer_window != Some(*window));
         for window in &live_windows {
@@ -466,17 +471,12 @@ impl LayoutEngine {
             let Some(buffer_id) = live_window.buffer_id() else {
                 return Err(Refusal::WindowSetChanged);
             };
-            let Some(original_freshness) = retained.display_snapshot.layout_freshness.as_ref()
-            else {
-                return Err(Refusal::WindowFreshnessChanged(*owner));
-            };
-            let Some(current_freshness) =
-                evaluator.window_display_snapshot_freshness(frame_id, window, buffer_id)
-            else {
-                return Err(Refusal::WindowFreshnessChanged(*owner));
-            };
-            if original_freshness != &current_freshness {
-                return Err(Refusal::WindowFreshnessChanged(*owner));
+            let current_freshness =
+                evaluator.window_display_snapshot_freshness(frame_id, window, buffer_id);
+            if current_freshness.is_none()
+                || retained.display_snapshot.layout_freshness != current_freshness
+            {
+                stale.push(*owner);
             }
         }
 
@@ -494,6 +494,7 @@ impl LayoutEngine {
                 template,
                 arena,
                 &mut self.font_metrics,
+                &stale,
                 |owner| {
                     let window = WindowId(owner.get() as u64);
                     (
@@ -502,6 +503,13 @@ impl LayoutEngine {
                     )
                 },
             )?;
+        // With nothing left to publish, a stale window is still a refusal of
+        // this base: withdraw what it had and do not retry until it changes.
+        if surfaces.is_empty()
+            && let Some(owner) = stale.iter().min_by_key(|owner| owner.get())
+        {
+            return Err(Refusal::WindowFreshnessChanged(*owner));
+        }
 
         Ok((
             frame_id,

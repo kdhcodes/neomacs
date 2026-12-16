@@ -6,6 +6,7 @@
 //! tests can also mirror output-cursor moves into a live window.
 
 use neovm_core::window::display::WindowDisplayContextExt;
+pub(crate) mod line_number_gutter;
 pub(crate) mod prepared_body;
 mod restart_sync;
 mod row_geometry;

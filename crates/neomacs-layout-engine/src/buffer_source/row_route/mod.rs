@@ -176,8 +176,9 @@ impl RowAcquisitionRoute {
 
 /// Per-window facts that disqualify the item-renderer route regardless of row
 /// content. Each active feature has buffer-pipeline bookkeeping (hscroll skip,
-/// selective display, word-wrap candidates, trailing-whitespace tracking) that
-/// the routed render deliberately does not replicate.
+/// selective display, trailing-whitespace tracking) that the routed render
+/// deliberately does not replicate. Word wrap disqualifies only lines that do
+/// not end inside the row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowRouteWindowPolicy {
     pub(crate) point_charpos: i64,
@@ -186,7 +187,7 @@ pub(crate) struct RowRouteWindowPolicy {
     pub(crate) word_wrap: bool,
     pub(crate) show_trailing_whitespace: bool,
     /// The window's effective wrap mode (GNU `it->line_wrap`, minus
-    /// WORD_WRAP which the `word_wrap` flag above refuses outright). It does
+    /// WORD_WRAP which the `word_wrap` flag above carries). It does
     /// not change WHAT the route renders — an over-wide line always routes
     /// only its fitting prefix and hands the walk back BEFORE the first char
     /// that does not fit, so the pipeline's own truncation/continuation
@@ -241,8 +242,10 @@ pub(crate) enum RouteRefusal {
     PolicyHscroll,
     /// Window policy: selective display active.
     PolicySelectiveDisplay,
-    /// Window policy: word wrap enabled.
-    PolicyWordWrap,
+    /// Under word wrap, the line does not end strictly inside this row, so it
+    /// may break at a candidate the route does not record. Every start from
+    /// here through `through` reaches the same edge.
+    WordWrapBreak { through: i64 },
     /// Window policy: trailing-whitespace highlight enabled.
     PolicyTrailingWhitespace,
     /// The line's FIRST char already crosses the right edge (no routable

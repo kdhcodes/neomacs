@@ -138,6 +138,96 @@ fn compositor_pixel_scroll_policy_requires_definition_and_binding_witnesses() {
 }
 
 #[test]
+fn hook_functions_declared_scroll_safe_permit_compositor_pixel_scroll() {
+    let mut eval = crate::test_utils::new_context();
+    let buffer = eval.buffer_manager_mut().create_buffer("scroll-safe");
+    let frame = eval
+        .frame_manager_mut()
+        .create_frame("scroll-safe", 800, 600, buffer);
+    let window = eval.frame_manager().get(frame).unwrap().selected_window;
+    eval.eval_str("(use-global-map (make-sparse-keymap)) (setq neomacs-compositor-scrolling t pixel-scroll-precision-mode t)").unwrap();
+    for name in [
+        "pixel-scroll-precision",
+        "pixel-scroll-precision-scroll-down",
+        "pixel-scroll-precision-scroll-down-page",
+        "pixel-scroll-precision-scroll-up",
+        "pixel-scroll-precision-scroll-up-page",
+        "pixel-scroll-precision-interpolate",
+    ] {
+        eval.eval_str(&format!("(fset '{name} (lambda () nil)) (put '{name} 'neomacs--scroll-definition (symbol-function '{name}))")).unwrap();
+    }
+    eval.eval_str("(define-key (current-global-map) [wheel-up] 'pixel-scroll-precision) (define-key (current-global-map) [wheel-down] 'pixel-scroll-precision)").unwrap();
+
+    for hook in ["pre-command-hook", "window-scroll-functions"] {
+        eval.eval_str(&format!("(setq {hook} '(my-quiet-hook))"))
+            .unwrap();
+        assert!(
+            !eval.permits_compositor_pixel_scroll(window),
+            "an undeclared function on {hook} still requires dispatch"
+        );
+        eval.eval_str("(put 'my-quiet-hook 'neomacs-scroll-safe t)")
+            .unwrap();
+        assert!(
+            eval.permits_compositor_pixel_scroll(window),
+            "a declared function on {hook} permits prediction"
+        );
+        eval.eval_str(&format!("(setq {hook} '(my-quiet-hook my-other-hook))"))
+            .unwrap();
+        assert!(
+            !eval.permits_compositor_pixel_scroll(window),
+            "every function on {hook} must be declared"
+        );
+        eval.eval_str(&format!("(setq {hook} '(my-other-hook))"))
+            .unwrap();
+        // A buffer-local list reaches the global one through `t`.
+        eval.buffer_manager_mut()
+            .get_mut(buffer)
+            .unwrap()
+            .set_buffer_local(
+                hook,
+                Value::list(vec![Value::symbol("my-quiet-hook"), Value::T]),
+            );
+        assert!(
+            !eval.permits_compositor_pixel_scroll(window),
+            "global {hook} functions are checked through a local list"
+        );
+        eval.eval_str(&format!(
+            "(set-default '{hook} '(my-quiet-hook)) (put 'my-quiet-hook 'neomacs-scroll-safe t)"
+        ))
+        .unwrap();
+        assert!(eval.permits_compositor_pixel_scroll(window));
+        eval.eval_str(&format!(
+            "(set-default '{hook} nil) (put 'my-quiet-hook 'neomacs-scroll-safe nil)"
+        ))
+        .unwrap();
+        eval.buffer_manager_mut()
+            .get_mut(buffer)
+            .unwrap()
+            .set_buffer_local(hook, Value::NIL);
+    }
+
+    // The declaration belongs to the symbol, not to its spelling: packages put
+    // uninterned functions on hooks (Doom's first-input trigger, for one).
+    eval.eval_str(
+        "(progn (put 'my-quiet-hook 'neomacs-scroll-safe t)
+                (setq my-private-hook (make-symbol \"my-quiet-hook\"))
+                (set-default 'pre-command-hook (list my-private-hook)))",
+    )
+    .unwrap();
+    eval.buffer_manager_mut()
+        .get_mut(buffer)
+        .unwrap()
+        .set_buffer_local("pre-command-hook", Value::list(vec![Value::T]));
+    assert!(
+        !eval.permits_compositor_pixel_scroll(window),
+        "an uninterned symbol does not inherit its namesake's declaration"
+    );
+    eval.eval_str("(put my-private-hook 'neomacs-scroll-safe t)")
+        .unwrap();
+    assert!(eval.permits_compositor_pixel_scroll(window));
+}
+
+#[test]
 fn mwheel_filter_click_events_preserves_compositor_pixel_scroll_and_avoids_extra_redisplay() {
     let mut eval = crate::test_utils::new_context();
     let buffer = eval

@@ -153,6 +153,92 @@ fn scroll_variable(
     (!value.is_unbound()).then_some(value)
 }
 
+/// Whether every function on `hook`, as the displayed buffer sees it, leaves a
+/// predicted scroll valid. Bound the traversal to reject cycles.
+fn hook_is_predictable(
+    ctx: &Context,
+    window: crate::window::WindowId,
+    hook: &ScrollSymbol,
+) -> bool {
+    let mut functions = scroll_variable(ctx, window, hook);
+    let mut global = false;
+    for _ in 0..32 {
+        let Some(tail) = functions else { return false };
+        if tail.is_nil() {
+            return true;
+        }
+        if !tail.is_cons() {
+            return false;
+        }
+        let function = tail.cons_car();
+        functions = Some(tail.cons_cdr());
+        // A local hook's `t` includes the global hook.
+        if function == Value::T && !global && tail.cons_cdr().is_nil() {
+            global = true;
+            let Some(symbol) = hook.value().as_symbol_id(ctx.symbol_mode()) else {
+                return false;
+            };
+            functions = Some(ctx.variables().default_value(symbol).unwrap_or(Value::NIL));
+            continue;
+        }
+        if !hook_function_is_predictable(ctx, window, function) {
+            tracing::debug!(target: "neovm_core::scroll_prediction", hook = hook.name, ?function, "hook function requires evaluator dispatch");
+            return false;
+        }
+    }
+    false
+}
+
+/// Arbitrary Lisp may change what a scroll does, so an unknown function refuses
+/// prediction. Two kinds are accepted: the standard functions below while they
+/// still have their shipped definition, and any symbol whose owner declares
+/// with a non-nil `neomacs-scroll-safe` property that it never scrolls, selects
+/// another window, replaces the command or resizes the window.
+fn hook_function_is_predictable(
+    ctx: &Context,
+    window: crate::window::WindowId,
+    function: Value,
+) -> bool {
+    // Look properties up on the symbol itself: an uninterned hook function
+    // must not borrow the declaration of its namesake.
+    let (Some(symbol), Some(name)) = (
+        function.as_symbol_id(ctx.symbol_mode()),
+        function.as_symbol_name(ctx.symbol_mode()),
+    ) else {
+        return false;
+    };
+    if ctx
+        .obarray()
+        .get_property_id(symbol, neovm_value::intern::intern("neomacs-scroll-safe"))
+        .is_some_and(|value| !value.is_nil())
+    {
+        return true;
+    }
+    let inert_now = match name {
+        // Only a no-op while ElDoc shows nothing.
+        "eldoc-pre-command-refresh-echo-area" => {
+            scroll_variable(ctx, window, &ELDOC_LAST_MESSAGE).is_some_and(|value| value.is_nil())
+        }
+        "mwheel-filter-click-events" => {
+            scroll_bound_variable(ctx, window, &MOUSE_WHEEL_CLICK_EVENT)
+                .is_some_and(|value| value != WHEEL_UP.value() && value != WHEEL_DOWN.value())
+        }
+        "neomacs--release-startup-gc-ceiling" | "tooltip-hide" => true,
+        _ => false,
+    };
+    inert_now
+        && ctx
+            .obarray()
+            .symbol_function_id(symbol)
+            .is_some_and(|definition| {
+                !definition.is_nil()
+                    && ctx
+                        .obarray()
+                        .get_property_id(symbol, NEOMACS_SCROLL_DEFINITION.id())
+                        == Some(definition)
+            })
+}
+
 impl ScrollContextExt for Context {
     fn publish_committed_scroll_preview(
         &mut self,
@@ -198,69 +284,12 @@ impl ScrollContextExt for Context {
         {
             return false;
         }
-        let mut hooks = variable(&PRE_COMMAND_HOOK);
-        let mut global = false;
-        // A local hook's `t` includes the global hook. Only the verified ElDoc
-        // no-op and standard non-scrolling hooks are predictable. Bound the
-        // traversal to reject cycles.
-        for _ in 0..32 {
-            let Some(tail) = hooks else { return false };
-            if tail.is_nil() {
-                break;
-            }
-            if !tail.is_cons() {
-                return false;
-            }
-            let hook = tail.cons_car();
-            hooks = Some(tail.cons_cdr());
-            if hook == Value::T && !global && tail.cons_cdr().is_nil() {
-                global = true;
-                hooks = Some(
-                    self.variables()
-                        .default_value(PRE_COMMAND_HOOK.value().as_symbol_id(symbol_mode).unwrap())
-                        .unwrap_or(Value::NIL),
-                );
-                continue;
-            }
-            let Some(name) = hook.as_symbol_name(symbol_mode) else {
-                return false;
-            };
-            if !matches!(
-                name,
-                "eldoc-pre-command-refresh-echo-area"
-                    | "mwheel-filter-click-events"
-                    | "neomacs--release-startup-gc-ceiling"
-                    | "tooltip-hide"
-            ) {
-                return false;
-            }
-            if name == "eldoc-pre-command-refresh-echo-area"
-                && variable(&ELDOC_LAST_MESSAGE).is_none_or(|value| !value.is_nil())
-            {
-                return false;
-            }
-            if name == "mwheel-filter-click-events"
-                && scroll_bound_variable(self, window, &MOUSE_WHEEL_CLICK_EVENT)
-                    .is_none_or(|value| value == WHEEL_UP.value() || value == WHEEL_DOWN.value())
-            {
-                return false;
-            }
-            let definition = self.obarray().symbol_function(name);
-            if definition.is_none_or(|definition| {
-                definition.is_nil()
-                    || self
-                        .obarray()
-                        .get_property(name, "neomacs--scroll-definition")
-                        != Some(definition)
-            }) {
-                return false;
-            }
-        }
-        if hooks.is_none_or(|hooks| !hooks.is_nil()) {
+        if !hook_is_predictable(self, window, &PRE_COMMAND_HOOK)
+            || !hook_is_predictable(self, window, &WINDOW_SCROLL_FUNCTIONS)
+        {
             return false;
         }
         for symbol in [
-            &WINDOW_SCROLL_FUNCTIONS,
             &ISEARCH_MODE,
             &PREFIX_ARG,
             &CURRENT_PREFIX_ARG,

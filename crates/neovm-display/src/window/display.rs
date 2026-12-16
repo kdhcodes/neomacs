@@ -1480,6 +1480,25 @@ pub fn layout_query_plists_are_current(
         && snapshot_string_plists_are_current(eval, buffer, snapshot, covered)
 }
 
+/// Whether walking a retained query's source again could not call
+/// `fontification-functions`. GNU `handle_fontified_prop` (src/xdisp.c:4667)
+/// calls them only where `fontified` is nil, so a set hook alone does not make
+/// fully fontified geometry stale. Bounds are as for
+/// [`layout_query_plists_are_current`], and skipped source counts.
+#[doc(hidden)]
+pub fn layout_query_source_is_fontified(
+    buffer: &Buffer,
+    snapshot: &WindowDisplaySnapshot,
+    start: LispCharPos1,
+    end: LispCharPos1,
+) -> bool {
+    let (first, last) = snapshot_buffer_char_span(snapshot).unwrap_or((start, end));
+    char_range_is_fully_fontified(
+        buffer,
+        motion_source_char_range(buffer, first.min(start), last.max(end)),
+    )
+}
+
 fn snapshot_string_plists_are_current(
     eval: &neovm_eval::emacs_core::eval::Context,
     buffer: &Buffer,
@@ -1705,6 +1724,10 @@ fn snapshot_span_is_fully_fontified(
     let Some(range) = snapshot_motion_source_char_range(buffer, snapshot) else {
         return false;
     };
+    char_range_is_fully_fontified(buffer, range)
+}
+
+fn char_range_is_fully_fontified(buffer: &Buffer, range: CharRange) -> bool {
     let (start, end) = (range.start(), range.end());
     let fontified_key = Value::from_sym_id(WellKnown::Fontified.id());
     let mut pos = start;

@@ -127,6 +127,7 @@ fn unseen_row_worker_glyphs_match_canonical_window_body() {
             word_wrap: false,
             word_wrap_policy: Default::default(),
             fringe: None,
+            line_number_width: 0.0,
             width: key.partition.text_body().width,
             text_origin: crate::display_row::geometry::DisplayRowTextAreaOrigin::at_frame_x(
                 key.partition.text_body().x,
@@ -173,6 +174,7 @@ fn unseen_row_worker_glyphs_match_canonical_window_body() {
             window_bounds,
             ncols,
             crate::bidi::ParagraphDirection::Auto,
+            None,
             mode,
         )
     })
@@ -4952,12 +4954,21 @@ fn connected_prepared_pages_export_a_bounded_surface_around_the_viewport() {
             .iter()
             .find(|coverage| coverage.content.window_id.get() == window.0 as i64)
             .expect("extra connected pages must not remove all compositor coverage");
-        assert!(coverage.content.matrix.rows.len() <= 192);
         assert_eq!(
             coverage.content.matrix.rows[coverage.anchor_row].start_charpos,
             anchor * line.len()
         );
         let current = &engine.retained_window_matrices[&DisplayWindowId::new(window.0 as i64)];
+        let visible = current
+            .matrix
+            .rows
+            .iter()
+            .filter(|row| row.enabled && row.role == GlyphRowRole::Text)
+            .count();
+        assert!(
+            coverage.content.matrix.rows.len() <= (visible * 3).max(192),
+            "the surface is bounded by a page on each side of the body"
+        );
         let last_visible = current
             .matrix
             .rows

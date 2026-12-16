@@ -9,6 +9,12 @@ use crate::{
     PresentedRegionKind, Rect, WindowMatrixEntry,
 };
 
+/// Most rows one published surface may carry: the visible body and about a
+/// page on each side, for the tallest window a worker page can cover. The
+/// exporter selects within this limit and [`ScrollCoverage::materialize`]
+/// rejects anything larger.
+pub const MAX_COVERAGE_ROWS: usize = 384;
+
 /// Identifies immutable coverage coordinates, independently of their content
 /// lease and logical frame. Proven identical retries may share an identity;
 /// growing a prefix may preserve the lease while changing these coordinates.
@@ -385,7 +391,7 @@ impl ScrollCoverage {
             || !self.origin.is_finite()
             || bounds.y > self.viewport.y + self.origin
             || bounds.bottom() < self.viewport.bottom() + self.origin
-            || self.content.matrix.rows.len() > 192
+            || self.content.matrix.rows.len() > MAX_COVERAGE_ROWS
             || self.hit_index.presentation() != frame.presentation_id
             || self.hit_index.regions().len() != 1
             || !self.hit_index.string_positions().is_empty()
