@@ -159,6 +159,39 @@ impl FrontendEventQueue {
         }
     }
 
+    /// Fold `event`, just popped from the front, into the next queued command
+    /// when both are pixel scrolls that one command can perform: same pointer
+    /// position, frame, modifiers and direction, and no more than `limit`
+    /// pixels together. Only internal events and reports of that same pointer
+    /// position, which macOS repeats before each wheel event, may stand
+    /// between them, so no other input is reordered.
+    ///
+    /// Returns `event` when it must be read on its own.
+    pub(crate) fn absorb_into_next_pixel_scroll(
+        &mut self,
+        event: InputEvent,
+        limit: f32,
+    ) -> Option<InputEvent> {
+        let Some(scroll) = PixelScrollFacts::of(&event) else {
+            return Some(event);
+        };
+        let Some(next) = self
+            .events
+            .iter_mut()
+            .find(|queued| !is_internal(queued) && !scroll.has_pointer_at(queued))
+        else {
+            return Some(event);
+        };
+        let Some(merged) = PixelScrollFacts::of(next).and_then(|next| scroll.merge(&next, limit))
+        else {
+            return Some(event);
+        };
+        let placeholder = InputEvent::LayoutInvalidated;
+        let latest = std::mem::replace(next, placeholder);
+        *next = merged.wrap(event, latest);
+        None
+    }
+
     #[doc(hidden)]
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
@@ -193,6 +226,106 @@ impl FrontendEventQueue {
         self.events
             .iter()
             .any(|event| counts_as_input(event, query, track_mouse, &ignored_while_no_input))
+    }
+}
+
+/// What decides whether two pixel scrolls are one motion.
+#[derive(Clone, Copy)]
+struct PixelScrollFacts {
+    delta: (f32, f32),
+    position: (f32, f32),
+    modifiers: super::keyboard::Modifiers,
+    frame: u64,
+}
+
+impl PixelScrollFacts {
+    /// Deliveries and latency tokens wrap the scroll they report.
+    fn of(event: &InputEvent) -> Option<Self> {
+        match event {
+            InputEvent::Tracked { event, .. } | InputEvent::Observed { event, .. } => {
+                Self::of(event)
+            }
+            InputEvent::PixelScroll {
+                delta_x,
+                delta_y,
+                x,
+                y,
+                modifiers,
+                target_frame_id,
+            } => Some(Self {
+                delta: (*delta_x, *delta_y),
+                position: (*x, *y),
+                modifiers: *modifiers,
+                frame: *target_frame_id,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether `event` only repeats where this scroll's pointer already is.
+    fn has_pointer_at(&self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::Tracked { event, .. } | InputEvent::Observed { event, .. } => {
+                self.has_pointer_at(event)
+            }
+            InputEvent::MouseMove {
+                x,
+                y,
+                modifiers,
+                target_frame_id,
+            } => {
+                (*x, *y) == self.position
+                    && *modifiers == self.modifiers
+                    && *target_frame_id == self.frame
+            }
+            _ => false,
+        }
+    }
+
+    fn vertical(&self) -> bool {
+        self.delta.1 != 0.0 && self.delta.0.abs() <= self.delta.1.abs()
+    }
+
+    fn merge(&self, next: &Self, limit: f32) -> Option<Self> {
+        let delta = (self.delta.0 + next.delta.0, self.delta.1 + next.delta.1);
+        (self.vertical()
+            && next.vertical()
+            && self.delta.1.is_sign_positive() == next.delta.1.is_sign_positive()
+            && delta.1.abs() <= limit
+            && self.position == next.position
+            && self.modifiers == next.modifiers
+            && self.frame == next.frame)
+            .then_some(Self { delta, ..*next })
+    }
+
+    /// One event with this delta that still consumes every delivery and token
+    /// of `earlier`, then those of `latest`.
+    fn wrap(&self, earlier: InputEvent, latest: InputEvent) -> InputEvent {
+        match earlier {
+            InputEvent::Tracked { receipt, event } => InputEvent::Tracked {
+                receipt,
+                event: Box::new(self.wrap(*event, latest)),
+            },
+            InputEvent::Observed { token, event } => InputEvent::Observed {
+                token,
+                event: Box::new(self.wrap(*event, latest)),
+            },
+            _ => self.replace_delta(latest),
+        }
+    }
+
+    fn replace_delta(&self, mut event: InputEvent) -> InputEvent {
+        let mut inner = &mut event;
+        while let InputEvent::Tracked { event, .. } | InputEvent::Observed { event, .. } = inner {
+            inner = event;
+        }
+        if let InputEvent::PixelScroll {
+            delta_x, delta_y, ..
+        } = inner
+        {
+            (*delta_x, *delta_y) = self.delta;
+        }
+        event
     }
 }
 

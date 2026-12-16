@@ -2252,6 +2252,21 @@ pub fn apply_tool_bar_event_modifiers(key_name: &str, modifiers_bits: u32) -> St
 }
 
 impl InputEvent {
+    fn pixel_scroll_position(&self) -> Option<(f32, f32, u64)> {
+        match self {
+            Self::Tracked { event, .. } | Self::Observed { event, .. } => {
+                event.pixel_scroll_position()
+            }
+            Self::PixelScroll {
+                x,
+                y,
+                target_frame_id,
+                ..
+            } => Some((*x, *y, *target_frame_id)),
+            _ => None,
+        }
+    }
+
     fn read_char_origin(&self) -> ReadCharOrigin {
         match self {
             Self::NativeNonKey { .. }
@@ -5961,6 +5976,30 @@ impl crate::emacs_core::eval::Context {
         }
     }
 
+    /// The most pixels one merged `event` may scroll, or `None` when it must
+    /// be read as it arrived. Only `pixel-scroll-precision` scrolls by the
+    /// pixel delta; other wheel commands count events. It turns a delta past
+    /// the window's text height into a line scroll (lisp/pixel-scroll.el), and
+    /// animates one past `pixel-scroll-precision-large-scroll-height`.
+    fn pixel_scroll_merge_limit(&self, event: &InputEvent) -> Option<f32> {
+        use neovm_value::intern::WellKnown;
+        let (x, y, frame) = event.pixel_scroll_position()?;
+        self.builtin_var_value(WellKnown::PixelScrollPrecisionMode.id())
+            .filter(|mode| !mode.is_nil())?;
+        let frame = if frame == 0 {
+            self.frames.selected_frame()?
+        } else {
+            self.frames
+                .get(neovm_value::display_vocab::FrameId(frame))?
+        };
+        let window = frame.tree.find(frame.tree.window_at(x, y)?)?;
+        let limit = window.bounds().height / 2.0;
+        let animated = self
+            .builtin_var_value(WellKnown::PixelScrollPrecisionLargeScrollHeight.id())
+            .and_then(|height| height.as_fixnum().map(|height| height as f32));
+        Some(animated.map_or(limit, |height| limit.min(height)))
+    }
+
     #[doc(hidden)]
     pub fn drain_ready_input_event_for_read_char(
         &mut self,
@@ -5995,6 +6034,19 @@ impl crate::emacs_core::eval::Context {
                     self.pull_ready_motion_into_pending_queue();
                     continue;
                 }
+                // Wheel events that arrive faster than Lisp scrolls would keep
+                // input pending, and redisplay waiting, until the gesture ends.
+                let event = match self.pixel_scroll_merge_limit(&event) {
+                    Some(limit) => {
+                        self.stage_ready_host_input_events_nonblocking();
+                        let queue = &mut self.command_loop.keyboard.pending_input_events;
+                        match queue.absorb_into_next_pixel_scroll(event, limit) {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    None => event,
+                };
                 idle_policy.stop_idle(self);
                 return Ok(Some(event));
             }

@@ -3662,6 +3662,171 @@ fn read_char_coalesces_pending_mouse_move_burst_and_preserves_final_endpoint_bef
     );
 }
 
+/// Wheel deltas `read-char` returns for `events`, all queued while Lisp was
+/// busy. `None` stands for a command other than a wheel event.
+fn read_queued_wheel_deltas(
+    precision_mode: bool,
+    events: &[crate::keyboard::InputEvent],
+) -> Vec<Option<(f64, f64)>> {
+    crate::test_utils::init_test_tracing();
+    let mut ev = crate::test_utils::new_context();
+    let buf = ev.edit.buffers.current_buffer_id().expect("current buffer");
+    let fid = ev.frame_manager_mut().create_frame("F1", 800, 600, buf);
+    ev.obarray_mut().set_symbol_value(
+        "pixel-scroll-precision-mode",
+        if precision_mode { Value::T } else { Value::NIL },
+    );
+    let tx = HostInputPublisher::install(&mut ev);
+    for event in events {
+        let mut event = event.clone();
+        if let crate::keyboard::InputEvent::PixelScroll {
+            target_frame_id, ..
+        }
+        | crate::keyboard::InputEvent::MouseMove {
+            target_frame_id, ..
+        }
+        | crate::keyboard::InputEvent::PresentedRegion {
+            target_frame_id, ..
+        } = &mut event
+        {
+            *target_frame_id = fid.0;
+        }
+        tx.send(event).expect("queue event");
+    }
+    tx.send(crate::keyboard::InputEvent::key_press(
+        crate::keyboard::KeyEvent::char('z'),
+    ))
+    .expect("queue end marker");
+    let mut read = Vec::new();
+    loop {
+        let event = ev.read_char().expect("read event");
+        if event == Value::fixnum('z' as i64) {
+            return read;
+        }
+        read.push(neovm_value::value::list_to_vec(&event).and_then(|parts| {
+            let delta = parts.get(4)?;
+            Some((delta.cons_car().as_float()?, delta.cons_cdr().as_float()?))
+        }));
+    }
+}
+
+fn queued_wheel(delta_x: f32, delta_y: f32, x: f32) -> crate::keyboard::InputEvent {
+    crate::keyboard::InputEvent::PixelScroll {
+        delta_x,
+        delta_y,
+        x,
+        y: 40.0,
+        modifiers: crate::keyboard::Modifiers::none(),
+        target_frame_id: 0,
+    }
+}
+
+fn queued_motion(x: f32) -> crate::keyboard::InputEvent {
+    crate::keyboard::InputEvent::MouseMove {
+        x,
+        y: 40.0,
+        modifiers: crate::keyboard::Modifiers::none(),
+        target_frame_id: 0,
+    }
+}
+
+/// A trackpad can send wheel events faster than Lisp scrolls. Reading each one
+/// alone keeps input pending forever, so redisplay never runs. The macOS
+/// frontend reports the pointer position again before every wheel event.
+#[test]
+fn read_char_merges_wheel_events_that_waited_behind_a_slow_command() {
+    let observed = crate::keyboard::InputEvent::PresentedRegion {
+        presentation: 1,
+        hit: None,
+        x: 30.0,
+        y: 40.0,
+        target_frame_id: 0,
+    };
+    let mut events = Vec::new();
+    for delta in [-3.0, -4.5, -2.5] {
+        events.push(observed.clone());
+        events.push(queued_motion(30.0));
+        events.push(observed.clone());
+        events.push(queued_wheel(0.0, delta, 30.0));
+    }
+    assert_eq!(
+        read_queued_wheel_deltas(true, &events),
+        [Some((0.0, -10.0))]
+    );
+}
+
+#[test]
+fn read_char_keeps_wheel_events_apart_when_merging_would_change_the_command() {
+    let up = queued_wheel(0.0, 5.0, 30.0);
+    let separate =
+        |events: &[crate::keyboard::InputEvent]| read_queued_wheel_deltas(true, events).len();
+    // A reversal, another pointer position, sideways motion, and a key.
+    assert_eq!(separate(&[up.clone(), queued_wheel(0.0, -5.0, 30.0)]), 2);
+    assert_eq!(separate(&[up.clone(), queued_wheel(0.0, 5.0, 31.0)]), 2);
+    assert_eq!(separate(&[up.clone(), queued_wheel(9.0, 5.0, 30.0)]), 2);
+    let key = crate::keyboard::InputEvent::key_press(crate::keyboard::KeyEvent::char('a'));
+    assert_eq!(separate(&[up.clone(), key, up.clone()]), 3);
+    // The pointer left and came back between the two.
+    assert_eq!(
+        separate(&[
+            up.clone(),
+            queued_motion(90.0),
+            queued_motion(30.0),
+            up.clone()
+        ]),
+        1,
+        "motion the queue already collapsed to the same position is no barrier"
+    );
+    assert_eq!(separate(&[up.clone(), queued_motion(90.0), up.clone()]), 2);
+    // `pixel-scroll-precision` pages by lines past one window height, so a
+    // merged step stays within half of this 600 pixel frame.
+    let flick = queued_wheel(0.0, 200.0, 30.0);
+    assert_eq!(separate(&[flick.clone(), flick]), 2);
+    // Other wheel commands count events rather than pixels.
+    assert_eq!(read_queued_wheel_deltas(false, &[up.clone(), up]).len(), 2);
+}
+
+#[test]
+fn merged_wheel_events_deliver_every_input_receipt() {
+    use neomacs_display_protocol::input_progress::InputStream;
+    let mut ev = crate::test_utils::new_context();
+    let buf = ev.edit.buffers.current_buffer_id().expect("current buffer");
+    let fid = ev.frame_manager_mut().create_frame("F1", 800, 600, buf);
+    ev.obarray_mut()
+        .set_symbol_value("pixel-scroll-precision-mode", Value::T);
+    let tx = HostInputPublisher::install(&mut ev);
+    let stream = InputStream::default();
+    let mut receipts = Vec::new();
+    for _ in 0..3 {
+        let delivery = stream.issue().expect("receipt");
+        receipts.push(delivery.receipt());
+        let mut event = queued_wheel(0.0, -4.0, 30.0);
+        if let crate::keyboard::InputEvent::PixelScroll {
+            target_frame_id, ..
+        } = &mut event
+        {
+            *target_frame_id = fid.0;
+        }
+        tx.send(crate::keyboard::InputEvent::Tracked {
+            receipt: delivery,
+            event: Box::new(event),
+        })
+        .expect("queue wheel");
+    }
+    let command = ev.input_progress.begin_command();
+    ev.read_char().expect("read merged wheel");
+    let consumed = ev.input_progress.current_command_receipts();
+    assert_eq!(consumed.len(), 3);
+    assert!(
+        consumed
+            .iter()
+            .zip(&receipts)
+            .all(|(consumed, sent)| consumed.same_input(sent))
+    );
+    drop(command);
+    assert!(receipts.iter().all(|receipt| !receipt.cancelled()));
+}
+
 #[test]
 fn read_char_honors_mouse_fine_grained_tracking_nil_vs_t() {
     crate::test_utils::init_test_tracing();
