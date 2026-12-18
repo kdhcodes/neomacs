@@ -2,6 +2,29 @@ use neovm_value::error::{FlowKind, FlowResultExt as _};
 #[path = "resources_test.rs"]
 mod resources_test;
 
+#[test]
+fn window_system_symbol_for_backend_preserves_gnu_x11_name() {
+    assert_eq!(
+        crate::emacs_core::display::window_system_symbol_for_backend(GraphicalBackend::X11),
+        "x"
+    );
+    // Only X11 installs Neo's GNU-identity Lisp dispatch. Other native
+    // backends keep `neo` so their frame creation, selection methods, and
+    // GUI admission continue to match the loaded Lisp layer.
+    for backend in [
+        GraphicalBackend::Cocoa,
+        GraphicalBackend::Windows,
+        GraphicalBackend::Android,
+        GraphicalBackend::Wayland,
+        GraphicalBackend::Web,
+    ] {
+        assert_eq!(
+            crate::emacs_core::display::window_system_symbol_for_backend(backend),
+            "neo"
+        );
+    }
+}
+
 use super::*;
 use crate::emacs_core::dispnew::pure::{
     builtin_internal_show_cursor, builtin_internal_show_cursor_p, builtin_open_termscript,
@@ -16,7 +39,10 @@ use crate::emacs_core::terminal::pure::{
     terminal_handle_value,
 };
 use neomacs_display_protocol::{GraphicalBackend, GraphicalDisplayIdentity, SelectionOwner};
-use neovm_eval::emacs_core::eval::{DisplayHost, GuiFrameHostRequest};
+use neovm_eval::emacs_core::eval::{
+    DisplayHost, GraphicalConnectionEstablisher, GuiFrameHostRequest, OpenedGraphicalConnection,
+    PopupMenuRequest,
+};
 use neovm_value::error::EvalError;
 use neovm_value::intern::resolve_sym;
 use std::cell::RefCell;
@@ -999,6 +1025,8 @@ fn resume_tty_signals_non_text_terminal_error() {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum XOpenConnectionHostEvent {
     Admission(Option<String>),
+    OpenGraphicalConnection(Option<String>),
+    Install,
     Resources(String),
     RealizeFrame,
     ResizeFrame,
@@ -1082,6 +1110,63 @@ fn install_x_open_connection_host(
     }));
     eval.set_display_host(Box::new(XOpenConnectionDisplayHost {
         identity,
+        state: Arc::clone(&state),
+    }));
+    state
+}
+
+/// Models the frontend's late connection: it opens one for a display that
+/// appeared after startup and hands back the installation that completes it.
+struct XOpenConnectionEstablisher {
+    identity: GraphicalDisplayIdentity,
+    state: Arc<Mutex<XOpenConnectionHostState>>,
+}
+
+impl GraphicalConnectionEstablisher for XOpenConnectionEstablisher {
+    fn open(&mut self, display: Option<&str>) -> Result<Option<OpenedGraphicalConnection>, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(XOpenConnectionHostEvent::OpenGraphicalConnection(
+                display.map(str::to_owned),
+            ));
+        let install_identity = self.identity.clone();
+        let identity = self.identity.clone();
+        let state = Arc::clone(&self.state);
+        Ok(Some(OpenedGraphicalConnection {
+            identity,
+            // Runs with the evaluator the connection is for, and installs the
+            // host that takes over from the unhosted session.
+            install: Box::new(move |eval: &mut neovm_eval::emacs_core::eval::Context| {
+                state
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push(XOpenConnectionHostEvent::Install);
+                eval.set_display_host(Box::new(XOpenConnectionDisplayHost {
+                    identity: Some(install_identity),
+                    state: Arc::clone(&state),
+                }));
+                Ok(())
+            }),
+        }))
+    }
+}
+
+/// Install an establisher on `eval` with no display host, which is what a
+/// daemon runs with: it sits at `HostRouteTier::NoHost` until a connection
+/// arrives.
+fn install_late_connection_establisher(
+    eval: &mut Context,
+    late: GraphicalDisplayIdentity,
+) -> Arc<Mutex<XOpenConnectionHostState>> {
+    let state = Arc::new(Mutex::new(XOpenConnectionHostState {
+        events: Vec::new(),
+        resources: "original resources".to_owned(),
+    }));
+    eval.set_graphical_connection_establisher(Box::new(XOpenConnectionEstablisher {
+        identity: late,
         state: Arc::clone(&state),
     }));
     state
@@ -1581,6 +1666,8 @@ fn x_open_connection_daemon_refuses_unavailable_host_without_mutation() {
         assert_eq!(x_open_connection_daemon_terminal_state(&mut eval), before);
         let state = state.lock().unwrap();
         assert_eq!(state.resources, "original resources");
+        // The refusal stands without asking anyone to open a connection: no
+        // establisher is installed, and a host alone does not open one.
         assert_eq!(
             state.events,
             [XOpenConnectionHostEvent::Admission(Some(":42".to_owned()))]
@@ -1770,6 +1857,8 @@ fn x_open_connection_daemon_preserves_general_helper_errors() {
         if let Some(state) = state {
             let state = state.lock().unwrap();
             assert_eq!(state.resources, "original resources");
+            // No establisher is installed, so no case asks anyone to open a
+            // connection: the host is consulted and the refusal stands.
             assert_eq!(
                 state.events,
                 [XOpenConnectionHostEvent::Admission(Some(":987".to_owned()))]
@@ -1786,6 +1875,137 @@ fn x_open_connection_daemon_preserves_general_helper_errors() {
         other => panic!("expected unchanged helper stringp error, got {other:?}"),
     }
     assert!(state.lock().unwrap().events.is_empty());
+}
+
+/// A daemon started without a display can acquire one afterwards.
+///
+/// A compositor hosted in the same process boots after Emacs starts, so its
+/// display exists only once the first graphical frame is asked for. The
+/// establisher opens the connection then and its installation installs the
+/// host that takes over; without an establisher the refusal stands, which is
+/// what `x_open_connection_daemon_refuses_unavailable_host_without_mutation`
+/// pins.
+#[test]
+fn daemon_admits_a_display_that_appears_after_startup() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = x_open_connection_daemon_test_context();
+    let Ok(late) =
+        GraphicalDisplayIdentity::named(GraphicalBackend::Wayland, "wayland-ewm-headless")
+    else {
+        panic!("display name should be valid");
+    };
+    // A daemon runs unhosted until a connection arrives, so only the
+    // establisher is installed; the admission path has no host to ask.
+    let state = install_late_connection_establisher(&mut eval, late);
+    assert!(!eval.has_hosted_display_session());
+
+    let request = || Some(Value::string("wayland-ewm-headless"));
+
+    // No startup connection: the path that refuses until the establisher opens
+    // one. There is no host yet, so the admission path does not reach one.
+    match ensure_daemon_graphical_connection(&mut eval, request()).kinded() {
+        Ok(_) => {}
+        other => panic!("a display that appeared after startup must be admissible, got {other:?}"),
+    }
+
+    // The installation installed the host that owns the connection, so a second
+    // request is admitted by the ordinary host path with no second open.
+    assert!(eval.has_hosted_display_session());
+    match ensure_daemon_graphical_connection(&mut eval, request()).kinded() {
+        Ok(_) => {}
+        other => panic!("the installed host must admit the connection it owns, got {other:?}"),
+    }
+
+    let events = state.lock().unwrap().events.clone();
+    assert_eq!(
+        events,
+        [
+            XOpenConnectionHostEvent::OpenGraphicalConnection(Some(
+                "wayland-ewm-headless".to_owned()
+            )),
+            XOpenConnectionHostEvent::Install,
+            XOpenConnectionHostEvent::Admission(Some("wayland-ewm-headless".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn late_establisher_rejects_noop_install_and_allows_retry_after_refused_display() {
+    crate::test_utils::init_test_tracing();
+
+    // 1. An establisher whose install callback fails to install a DisplayHost
+    //    must error and exhaust the slot rather than admitting without a host.
+    let mut eval = x_open_connection_daemon_test_context();
+    struct NoopInstallEstablisher {
+        identity: GraphicalDisplayIdentity,
+    }
+    impl GraphicalConnectionEstablisher for NoopInstallEstablisher {
+        fn open(
+            &mut self,
+            _display: Option<&str>,
+        ) -> Result<Option<OpenedGraphicalConnection>, String> {
+            Ok(Some(OpenedGraphicalConnection {
+                identity: self.identity.clone(),
+                install: Box::new(|_eval| Ok(())),
+            }))
+        }
+    }
+    let late = GraphicalDisplayIdentity::named(GraphicalBackend::Wayland, "wayland-noop").unwrap();
+    eval.set_graphical_connection_establisher(Box::new(NoopInstallEstablisher {
+        identity: late.clone(),
+    }));
+    let err = ensure_daemon_graphical_connection(&mut eval, Some(Value::string("wayland-noop")));
+    assert!(err.is_err(), "noop install must not admit a connection");
+    assert!(!eval.has_hosted_display_session());
+    drop(eval);
+
+    // 2. A refused display name keeps the establisher Available so a later
+    //    valid request succeeds without losing the slot.
+    let mut eval = x_open_connection_daemon_test_context();
+    struct ValidatingEstablisher {
+        identity: GraphicalDisplayIdentity,
+        state: Arc<Mutex<XOpenConnectionHostState>>,
+    }
+    impl GraphicalConnectionEstablisher for ValidatingEstablisher {
+        fn open(
+            &mut self,
+            display: Option<&str>,
+        ) -> Result<Option<OpenedGraphicalConnection>, String> {
+            if display != Some("wayland-real") {
+                return Err(format!("mismatched display {display:?}"));
+            }
+            let identity = self.identity.clone();
+            let install_identity = self.identity.clone();
+            let state = Arc::clone(&self.state);
+            Ok(Some(OpenedGraphicalConnection {
+                identity,
+                install: Box::new(move |eval| {
+                    eval.set_display_host(Box::new(XOpenConnectionDisplayHost {
+                        identity: Some(install_identity),
+                        state: Arc::clone(&state),
+                    }));
+                    Ok(())
+                }),
+            }))
+        }
+    }
+    let real = GraphicalDisplayIdentity::named(GraphicalBackend::Wayland, "wayland-real").unwrap();
+    let state = Arc::new(Mutex::new(XOpenConnectionHostState {
+        events: Vec::new(),
+        resources: "original resources".to_owned(),
+    }));
+    eval.set_graphical_connection_establisher(Box::new(ValidatingEstablisher {
+        identity: real,
+        state,
+    }));
+    assert!(
+        ensure_daemon_graphical_connection(&mut eval, Some(Value::string("wayland-99"))).is_err()
+    );
+    assert!(!eval.has_hosted_display_session());
+    assert!(
+        ensure_daemon_graphical_connection(&mut eval, Some(Value::string("wayland-real"))).is_ok()
+    );
+    assert!(eval.has_hosted_display_session());
 }
 
 #[test]
@@ -2271,6 +2491,32 @@ fn x_display_pixel_size_errors_match_batch_shapes() {
         }
         other => panic!("expected error signal, got {other:?}"),
     }
+}
+
+#[test]
+fn x_backspace_delete_keys_p_accepts_a_live_x11_frame() {
+    use crate::window::{DisplayFrameExt, FrameDisplayIdentity};
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let frame_id = crate::emacs_core::window_cmds::ensure_selected_frame_id(&mut eval);
+    let frame = eval
+        .frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("selected frame");
+    frame.set_window_system(Some(Value::symbol("x")));
+    frame.set_display_identity(FrameDisplayIdentity::Graphical(
+        GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap(),
+    ));
+
+    // Startup's normal-erase-is-backspace setup calls this through the X arm.
+    // The synthetic display has no server, so the auxiliary query falls back
+    // to the standard keyboard instead of failing startup.
+    assert_eq!(
+        builtin_x_backspace_delete_keys_p_eval(&mut eval, vec![Value::make_frame(frame_id.0)],)
+            .unwrap(),
+        Value::T
+    );
 }
 
 #[test]
@@ -4703,6 +4949,35 @@ fn x_focus_frame_activates_the_host_window() {
     builtin_x_focus_frame(&mut eval, vec![Value::make_frame(frame_id.0), Value::T]).unwrap();
 
     assert_eq!(&*requests.borrow(), &[(frame_id, false), (frame_id, true)]);
+}
+
+#[test]
+fn x_focus_frame_no_activate_skips_x11_host_activation() {
+    use crate::window::{DisplayFrameExt, FrameDisplayIdentity};
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = neovm_eval::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+    let frame_id = crate::emacs_core::window_cmds::ensure_selected_frame_id(&mut eval);
+    let frame = eval
+        .frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("selected frame");
+    frame.set_window_system(Some(Value::symbol("x")));
+    frame.set_display_identity(FrameDisplayIdentity::Graphical(
+        GraphicalDisplayIdentity::named(GraphicalBackend::X11, ":42").unwrap(),
+    ));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    eval.set_display_host(Box::new(FocusRecordingDisplayHost {
+        requests: Rc::clone(&requests),
+    }));
+
+    // GNU NOACTIVATE on X11 only sets input focus; sending `_NET_ACTIVE_WINDOW`
+    // would make EXWM's workspace handler call x-focus-frame NOACTIVATE again.
+    builtin_x_focus_frame(&mut eval, vec![Value::make_frame(frame_id.0), Value::T]).unwrap();
+    assert!(requests.borrow().is_empty());
+
+    builtin_x_focus_frame(&mut eval, vec![Value::make_frame(frame_id.0)]).unwrap();
+    assert_eq!(&*requests.borrow(), &[(frame_id, false)]);
 }
 
 #[test]

@@ -118,6 +118,7 @@ fn directwrite_find_font_prefers_exact_weight_over_lighter_relaxed_candidate() {
             scope: FontCandidateScope::Family(family.clone()),
             required: RequiredFontCoverage::Any,
             charset_ranges: Vec::new(),
+            any_of_chars: None,
             languages: Vec::new(),
             requested_weight: 400,
             requested_slant: FontSlant::Normal,
@@ -165,6 +166,7 @@ fn regular_face(backend: &DirectWriteBackend, family: &str) -> Option<PlatformFo
         scope: FontCandidateScope::Family(name),
         required: RequiredFontCoverage::Any,
         charset_ranges: Vec::new(),
+        any_of_chars: None,
         languages: Vec::new(),
         requested_weight: 400,
         requested_slant: FontSlant::Normal,
@@ -573,6 +575,7 @@ fn simsun_and_yahei_queries_keep_the_gdi_face_name() {
             scope: FontCandidateScope::Family(name),
             required: RequiredFontCoverage::Any,
             charset_ranges: Vec::new(),
+            any_of_chars: None,
             languages: Vec::new(),
             requested_weight: 400,
             requested_slant: FontSlant::Normal,
@@ -630,4 +633,59 @@ fn courier_new_family_is_the_gdi_logfont_face_name() {
     let backend = DirectWriteBackend::default();
     let matched = regular_face(&backend, "Courier New").expect("Courier New is a Windows face");
     assert_family_is_gdi_logfont(&matched);
+}
+
+#[test]
+fn native_fallback_enforces_charset_ranges_and_any_of_chars() {
+    let backend = DirectWriteBackend::default();
+    let base_family = FontFamilyName::new("Consolas").expect("family name");
+    let base_query =
+        |charset_ranges: Vec<(u32, u32)>, any_of_chars: Option<Vec<u32>>| FontCandidateQuery {
+            scope: FontCandidateScope::NativeFallback {
+                base_family: base_family.clone(),
+            },
+            required: RequiredFontCoverage::Character('A'),
+            charset_ranges,
+            any_of_chars,
+            languages: Vec::new(),
+            requested_weight: 400,
+            requested_slant: FontSlant::Normal,
+            requested_width: FontWidth::Normal,
+            direction: TextDirection::LeftToRight,
+        };
+
+    let unconstrained = backend.list_candidates(&base_query(Vec::new(), None));
+    assert!(
+        !unconstrained.is_empty(),
+        "DirectWrite native fallback for 'A' must find a system font"
+    );
+
+    // An unmapped noncharacter codepoint (U+10FFFD) must reject the fallback
+    // candidate when required by `charset_ranges` or `any_of_chars`.
+    let impossible_range = backend.list_candidates(&base_query(vec![(0x10_FFFD, 0x10_FFFD)], None));
+    assert!(
+        impossible_range.is_empty(),
+        "NativeFallback must reject candidates failing charset_ranges"
+    );
+
+    let impossible_any = backend.list_candidates(&base_query(Vec::new(), Some(vec![0x10_FFFD])));
+    assert!(
+        impossible_any.is_empty(),
+        "NativeFallback must reject candidates failing any_of_chars"
+    );
+
+    let empty_any = backend.list_candidates(&base_query(Vec::new(), Some(Vec::new())));
+    assert!(
+        empty_any.is_empty(),
+        "NativeFallback must reject empty any_of_chars"
+    );
+
+    let matching_any = backend.list_candidates(&base_query(
+        Vec::new(),
+        Some(vec![0x10_FFFD, u32::from('A')]),
+    ));
+    assert!(
+        !matching_any.is_empty(),
+        "NativeFallback must accept a candidate covering at least one any_of_chars codepoint"
+    );
 }

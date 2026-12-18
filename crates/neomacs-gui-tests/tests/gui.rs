@@ -103,6 +103,12 @@ mod cursor_geometry_telemetry;
 mod ctl_char_posn_gui_oracle;
 #[path = "cursor_row_walk_gui_oracle.rs"]
 mod cursor_row_walk_gui_oracle;
+#[cfg(target_os = "linux")]
+#[path = "issue_1036_cyrillic_realized_fontset_gui_oracle.rs"]
+mod issue_1036_cyrillic_realized_fontset_gui_oracle;
+
+#[path = "fontset_charset_property_and_ascii_fallback_gui_oracle.rs"]
+mod fontset_charset_property_and_ascii_fallback_gui_oracle;
 #[path = "issue_913_invisible_ellipsis_cursor_gui_oracle.rs"]
 mod issue_913_invisible_ellipsis_cursor_gui_oracle;
 #[path = "issue_941_folded_display_string_cursor_gui_oracle.rs"]
@@ -135,6 +141,8 @@ mod macos_delete_keys_oracle;
 mod macos_frame_geometry_oracle;
 #[path = "macos_move_frame_functions_oracle.rs"]
 mod macos_move_frame_functions_oracle;
+#[path = "macos_ns_appearance_titlebar.rs"]
+mod macos_ns_appearance_titlebar;
 #[path = "monitor_workarea_x11_gui_oracle.rs"]
 mod monitor_workarea_x11_gui_oracle;
 #[path = "scroll_paging_914_gui_oracle.rs"]
@@ -223,6 +231,9 @@ mod fontset_rescale_owner_gui_oracle;
 
 #[path = "color_resolution_gui_oracle.rs"]
 mod color_resolution_gui_oracle;
+
+#[path = "font_listing_gui_oracle.rs"]
+mod font_listing_gui_oracle;
 
 #[path = "font_otf_spec_selection.rs"]
 mod font_otf_spec_selection;
@@ -558,3 +569,7 @@ mod hosted_parallel_opt_in_gui;
 #[cfg(target_os = "linux")]
 #[path = "issue_963_overlay_string_click_gui_oracle.rs"]
 mod issue_963_overlay_string_click_gui_oracle;
+
+#[cfg(target_os = "linux")]
+#[path = "exwm_support.rs"]
+mod exwm_support;

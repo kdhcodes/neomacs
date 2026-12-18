@@ -715,9 +715,17 @@ pub(crate) fn build_render_event_loop_with_display(
     build_render_event_loop_impl(false, explicit_display).map(super::RenderEventLoop)
 }
 
-/// Build a render event loop for the legacy render-thread helper.
+/// Build a render event loop for a thread that is not the process main thread.
 pub(crate) fn build_render_event_loop_any_thread() -> Result<super::RenderEventLoop, String> {
     build_render_event_loop_impl(true, None).map(super::RenderEventLoop)
+}
+
+/// Build a render event loop for a non-main thread with an optional explicit
+/// display target.
+pub(crate) fn build_render_event_loop_any_thread_with_display(
+    explicit_display: Option<&crate::display_identity::ExplicitDisplayRequest>,
+) -> Result<super::RenderEventLoop, String> {
+    build_render_event_loop_impl(true, explicit_display).map(super::RenderEventLoop)
 }
 
 /// Run the render loop with an already-created event loop.
@@ -740,6 +748,7 @@ pub(crate) fn run_render_loop_with_event_loop(
                 size: InitialWindowSize { width, height },
                 visibility: crate::thread_comm::WindowVisibility::Visible,
                 decorated: true,
+                override_redirect: false,
                 window_identity: crate::window_identity::WindowIdentity::default(),
             },
             evaluator: None,
@@ -827,6 +836,8 @@ fn run_render_loop_with_startup(
         image_metadata: Arc::clone(&image_metadata),
         commands: command_rx.clone(),
     };
+    #[cfg(target_os = "macos")]
+    super::macos_quit_redirect::install_delegate(&comms.input_tx, event_loop.create_proxy());
     let result = startup::run(
         event_loop,
         initial,

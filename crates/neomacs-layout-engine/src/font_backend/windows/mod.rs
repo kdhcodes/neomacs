@@ -5,11 +5,13 @@
 
 mod catalog;
 mod cell_metrics;
+mod family_list;
 mod glyph_metrics;
 pub(crate) use glyph_metrics::DirectWriteFaceCache;
 #[cfg(test)]
 pub(crate) use glyph_metrics::exact_directwrite_face_opens;
 
+use super::candidate_cache::{CandidateCache, CandidateQueryKey};
 use super::native_asset_cache::NativeFontAssetCache;
 use super::{
     FontBackend, FontCandidate, FontCandidateQuery, FontCandidateScope, FontCoveragePages,
@@ -50,6 +52,83 @@ pub struct DirectWriteBackend {
     /// once per opened font via `IDWriteFontFace1::GetUnicodeRanges`, cleared
     /// on every catalog generation bump.
     opened_charsets: Mutex<HashMap<DirectWriteCoverageKey, Option<Arc<FontCoveragePages>>>>,
+    /// Built family and whole-catalog candidate slices for the current
+    /// catalog generation.
+    candidate_cache: Mutex<CandidateCache>,
+}
+
+impl DirectWriteBackend {
+    /// Catalog enumeration for a family or the whole collection, reused until
+    /// the catalog generation changes. Enumeration reads only the fields
+    /// `CandidateQueryKey` keeps (`required`, `charset_ranges`,
+    /// `any_of_chars`).
+    fn cached_catalog_candidates(
+        &self,
+        scope: CatalogScope<'_>,
+        query: &FontCandidateQuery,
+    ) -> Vec<FontCandidate> {
+        let key = CandidateQueryKey::of(query);
+        if let Some(cached) = self
+            .candidate_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return cached.to_vec();
+        }
+        let candidates = enumerate_catalog_candidates(scope, query);
+        self.candidate_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, Arc::from(candidates.as_slice()));
+        candidates
+    }
+}
+
+/// The part of DirectWrite's system collection a cached enumeration covers.
+#[derive(Clone, Copy)]
+enum CatalogScope<'a> {
+    Family(&'a FontFamilyName),
+    All,
+}
+
+/// Enumerate DirectWrite's system collection for a family or for every
+/// family.
+fn enumerate_catalog_candidates(
+    scope: CatalogScope<'_>,
+    query: &FontCandidateQuery,
+) -> Vec<FontCandidate> {
+    match scope {
+        CatalogScope::Family(family) => {
+            let Some(dw_family) = FontCollection::system()
+                .font_family_by_name(family.as_str())
+                .ok()
+                .flatten()
+            else {
+                return Vec::new();
+            };
+            // DirectWrite's typographic family "Microsoft YaHei" also
+            // contains Light. GNU `EnumFontFamiliesEx` for lfFaceName
+            // "Microsoft YaHei" does not (`w32font.c`
+            // `w32_enumfont_pattern_entity`). Admit only faces whose
+            // LOGFONT name is the requested family.
+            (0..dw_family.get_font_count())
+                .filter_map(|index| dw_family.font(index).ok())
+                .filter(|font| font_supports_query(font, query))
+                .filter(|font| gdi_face_name_is(font, family.as_str()))
+                .filter_map(font_candidate_from_font)
+                .collect()
+        }
+        CatalogScope::All => FontCollection::system()
+            .families_iter()
+            .flat_map(|family| {
+                (0..family.get_font_count()).filter_map(move |index| family.font(index).ok())
+            })
+            .filter(|font| font_supports_query(font, query))
+            .filter_map(font_candidate_from_font)
+            .collect(),
+    }
 }
 
 impl FontBackend for DirectWriteBackend {
@@ -57,18 +136,10 @@ impl FontBackend for DirectWriteBackend {
         FontBackendKind::DirectWrite
     }
 
+    /// GDI face names from GNU's three w32 frame font drivers
+    /// (`family_list`).
     fn list_families(&self) -> Vec<FontFamilyName> {
-        let collection = FontCollection::system();
-        collection
-            .families_iter()
-            .flat_map(localized_family_names)
-            .filter_map(FontFamilyName::new)
-            .filter(|name| {
-                collection
-                    .font_family_by_name(name.as_str())
-                    .is_ok_and(|family| family.is_some())
-            })
-            .collect()
+        family_list::frame_family_list()
     }
 
     fn resolve_family(&self, family: &str) -> String {
@@ -85,36 +156,18 @@ impl FontBackend for DirectWriteBackend {
             .unwrap_or_default()
     }
 
+    fn charless_discovery(&self) -> super::CharlessDiscovery {
+        super::CharlessDiscovery::NamedFamilies
+    }
+
     fn list_candidates(&self, query: &FontCandidateQuery) -> Vec<FontCandidate> {
         match &query.scope {
             FontCandidateScope::Family(family) => {
-                let Some(dw_family) = FontCollection::system()
-                    .font_family_by_name(family.as_str())
-                    .ok()
-                    .flatten()
-                else {
-                    return Vec::new();
-                };
-                // DirectWrite's typographic family "Microsoft YaHei" also
-                // contains Light. GNU `EnumFontFamiliesEx` for lfFaceName
-                // "Microsoft YaHei" does not (`w32font.c`
-                // `w32_enumfont_pattern_entity`). Admit only faces whose
-                // LOGFONT name is the requested family.
-                (0..dw_family.get_font_count())
-                    .filter_map(|index| dw_family.font(index).ok())
-                    .filter(|font| font_supports_required(font, &query.required))
-                    .filter(|font| gdi_face_name_is(font, family.as_str()))
-                    .filter_map(font_candidate_from_font)
-                    .collect()
+                self.cached_catalog_candidates(CatalogScope::Family(family), query)
             }
-            FontCandidateScope::All => FontCollection::system()
-                .families_iter()
-                .flat_map(|family| {
-                    (0..family.get_font_count()).filter_map(move |index| family.font(index).ok())
-                })
-                .filter(|font| font_supports_required(font, &query.required))
-                .filter_map(font_candidate_from_font)
-                .collect(),
+            FontCandidateScope::All => self.cached_catalog_candidates(CatalogScope::All, query),
+            // System fallback is not keyed by `CandidateQueryKey` (it is not
+            // shown to read only keyed fields), so it is never cached.
             FontCandidateScope::NativeFallback { .. } => {
                 native_fallback_candidate(query).into_iter().collect()
             }
@@ -153,6 +206,25 @@ impl FontBackend for DirectWriteBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key, pages);
         covered
+    }
+
+    /// Listing defers the expensive part of finalization to first use: GDI
+    /// face authority (and any rebinding to GDI's copy of a file) for a file
+    /// face, and reading the font file for a native face. The structural
+    /// checks that decide whether a native face can open at all stay here,
+    /// so listing still publishes only faces this backend can open.
+    fn finalize_listed(&self, matched: PlatformFontCandidate) -> Option<super::ListedFace> {
+        if matches!(&matched.locator, PlatformFontCandidateLocator::File(_)) {
+            return Some(super::ListedFace::Deferred(matched));
+        }
+        let font = find_font(matched.family(), &matched.identity)?;
+        let face = font.create_font_face();
+        let files = face.files().ok()?;
+        let [_] = files.as_slice() else {
+            return None;
+        };
+        (face.get_index() == matched.identity.file_face_index())
+            .then_some(super::ListedFace::Deferred(matched))
     }
 
     fn finalize_match(&self, matched: PlatformFontCandidate) -> Option<PlatformFontMatch> {
@@ -211,6 +283,20 @@ impl FontBackend for DirectWriteBackend {
         open_font_face_for_match(matched).and_then(|face| font_design_metrics(&face))
     }
 
+    /// GNU w32font opens `lfHeight = -size` and still reports the request as
+    /// `font->pixel_size` (`src/w32font.c:1072-1142`).
+    fn open_driver_chosen(
+        &self,
+        matched: &PlatformFontMatch,
+        requested: neovm_core::emacs_core::display_host::NonPositivePixelSize,
+    ) -> super::DriverChosenOpen {
+        match cell_metrics::gdi_driver_chosen_em(matched, requested) {
+            Some(render) => super::DriverChosenOpen::ReportsRequest { render, requested },
+            // `w32font_open_internal` returns 0 when GDI creates no font.
+            None => super::DriverChosenOpen::Unopenable,
+        }
+    }
+
     fn cell_metrics(
         &self,
         matched: &PlatformFontMatch,
@@ -232,6 +318,10 @@ impl FontBackend for DirectWriteBackend {
 
     fn advance_catalog_generation(&mut self) {
         self.native_assets.clear();
+        self.candidate_cache
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.opened_charsets
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -293,14 +383,54 @@ fn face_supports_char(face: &FontFace, ch: char) -> bool {
         .is_ok_and(|glyphs| glyphs.first().copied().unwrap_or(0) != 0)
 }
 
-fn font_supports_required(font: &Font, required: &RequiredFontCoverage) -> bool {
-    let codepoints: Vec<u32> = required.chars().map(u32::from).collect();
-    if codepoints.is_empty() {
+/// Enforce spec-level `charset_ranges` and `any_of_chars` constraints without
+/// re-checking `query.required` (used by `NativeFallback`, where DirectWrite
+/// `MapCharacters` may map only a prefix of `query.required`).
+fn font_supports_spec_constraints(font: &Font, query: &FontCandidateQuery) -> bool {
+    let mut required_codepoints: Vec<u32> = Vec::new();
+    for &(first, second) in &query.charset_ranges {
+        let from = first.min(second);
+        let to = first.max(second);
+        required_codepoints.extend(from..=to);
+    }
+    let needs_any = query.any_of_chars.as_deref();
+    if required_codepoints.is_empty() && needs_any.is_none() {
         return true;
     }
-    font.create_font_face()
-        .glyph_indices(&codepoints)
-        .is_ok_and(|glyphs| glyphs.iter().all(|glyph| *glyph != 0))
+    let face = font.create_font_face();
+    if !required_codepoints.is_empty()
+        && !face
+            .glyph_indices(&required_codepoints)
+            .is_ok_and(|glyphs| glyphs.iter().all(|glyph| *glyph != 0))
+    {
+        return false;
+    }
+    if let Some(any_of) = needs_any {
+        if any_of.is_empty() {
+            return false;
+        }
+        if !face
+            .glyph_indices(any_of)
+            .is_ok_and(|glyphs| glyphs.iter().any(|glyph| *glyph != 0))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn font_supports_query(font: &Font, query: &FontCandidateQuery) -> bool {
+    let required_chars: Vec<u32> = query.required.chars().map(u32::from).collect();
+    if !required_chars.is_empty() {
+        let face = font.create_font_face();
+        if !face
+            .glyph_indices(&required_chars)
+            .is_ok_and(|glyphs| glyphs.iter().all(|glyph| *glyph != 0))
+        {
+            return false;
+        }
+    }
+    font_supports_spec_constraints(font, query)
 }
 
 fn rebind_file_candidate_to_gdi_face(
@@ -424,6 +554,7 @@ fn native_fallback_candidate(query: &FontCandidateQuery) -> Option<FontCandidate
             to_directwrite_stretch(query.requested_width),
         )
         .mapped_font
+        .filter(|font| font_supports_spec_constraints(font, query))
         .and_then(font_candidate_from_font)
 }
 

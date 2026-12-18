@@ -20,11 +20,12 @@ use self::keymap_lookup::{list_keymap_define, list_keymap_set_parent, make_spars
 use self::protocol::tty_host::TtyFrameHostFactory;
 pub use self::protocol::{
     CharFontQuery, DisplayHost, FrameFontQuery, FrameFontRequest, FrameFontSelection,
+    GraphicalConnectionEstablisher, GraphicalConnectionEstablisherSlot, OpenedGraphicalConnection,
     OpeningGuiFrameClaim, OpeningGuiFrameToken, SymbolFontPolicyInputs,
 };
 pub use self::protocol::{
-    FontOpeningSize, FrameFontSize, TerminalCreateRequest, TerminalDisplayTarget,
-    TerminalFloatPlacement, TerminalGridSize, TerminalId,
+    DriverPixelSize, FontOpeningSize, FrameFontSize, NonPositivePixelSize, TerminalCreateRequest,
+    TerminalDisplayTarget, TerminalFloatPlacement, TerminalGridSize, TerminalId,
 };
 use super::advice::VariableWatcherList;
 use super::autoload::AutoloadManager;
@@ -45,6 +46,7 @@ use crate::emacs_core::eval::data::window_state::{
     BodyRedisplayRevision, BufferRedisplayRevisions, ForcedBodyRedisplay, FrameManager,
     RedisplayOptimizationsRevision,
 };
+pub use crate::host_effect::contracts::InitialWindowReadyOutcome;
 pub use neomacs_display_protocol::GraphicalFaceAttribute;
 use neovm_edit::buffer::{BufferId, BufferManager, CharPos0, EmacsBytePos, LispCharPos1};
 use neovm_edit::emacs_core::bookmark::BookmarkManager;
@@ -2840,6 +2842,11 @@ pub struct GuiFrameHostRequest {
     pub visibility: neovm_value::display_vocab::FrameVisibility,
     pub decorated: bool,
     pub fullscreen: Option<FrameFullscreen>,
+    /// GNU's `x-no-window-manager`: create a new top-level window
+    /// override-redirect so a window manager never adopts Emacs's own frames
+    /// (notably EXWM, which otherwise tiles its floating frames as clients).
+    /// Ignored by resize requests.
+    pub override_redirect: bool,
 }
 
 impl GuiFrameHostRequest {
@@ -2860,6 +2867,10 @@ impl GuiFrameHostRequest {
             fullscreen: frame
                 .known_parameter(neovm_value::display_vocab::FrameParam::Fullscreen)
                 .and_then(|value| FrameFullscreen::from_symbol_value(&value)),
+            // Override-redirect is a creation-time X property already applied
+            // when the window was created; finalizing a live frame does not
+            // recreate the native window.
+            override_redirect: false,
         }
     }
 }
@@ -2906,7 +2917,6 @@ pub struct FontSpecListQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedFontEntity {
     pub font: ResolvedFontSpecMatch,
-    pub pixel_size: Option<u32>,
     pub average_width: Option<i32>,
 }
 
@@ -3108,6 +3118,25 @@ impl ResolvedFrameFont {
     }
 }
 
+/// GNU `FONT_SIZE_INDEX` of a font entity a driver lists: 0 for a scalable
+/// face, the strike's pixel size for a fixed one (`src/ftfont.c:269-274`,
+/// `src/w32font.c:1268-1272`, `src/macfont.m:933-937`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityPixelSize {
+    Scalable,
+    Fixed(std::num::NonZeroU32),
+}
+
+impl EntityPixelSize {
+    /// The entity's Lisp-visible `:size`.
+    pub fn lisp_value(self) -> i64 {
+        match self {
+            Self::Scalable => 0,
+            Self::Fixed(pixels) => i64::from(pixels.get()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedFontSpecMatch {
     /// Exact host selection, retained independently of public font properties.
@@ -3123,6 +3152,9 @@ pub struct ResolvedFontSpecMatch {
     pub width: Option<FontWidth>,
     pub spacing: Option<i32>,
     pub postscript_name: Option<neovm_value::heap_types::LispString>,
+    /// `None` while discovery has not classified the face as scalable or
+    /// fixed; the entity then carries no `:size`.
+    pub size: Option<EntityPixelSize>,
 }
 
 /// Metrics of a font file probed at an exact pixel size, following GNU
@@ -3163,7 +3195,10 @@ pub struct FontEntityMetricsRequest {
 /// Complete native answer for `font-info` on a font entity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedFontEntityMetrics {
+    /// The strike the host opened and measured.
     pub metrics: FontPxProbeResult,
+    /// GNU `font->pixel_size`, which `font-info` reports and names.
+    pub driver_pixel_size: DriverPixelSize,
     pub file: Option<neovm_value::heap_types::LispString>,
     pub capability: Option<FontOtfCapability>,
 }
@@ -3190,6 +3225,9 @@ pub struct FontOpenEntityRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenedFontEntity {
     pub font: ResolvedOpenedFont,
+    /// GNU `font->pixel_size`, which `query-font` and the object's name
+    /// report; `font` holds the strike the host actually opened.
+    pub driver_pixel_size: DriverPixelSize,
     pub reported_size: i64,
     pub spacing: Option<i32>,
 }
@@ -4002,7 +4040,7 @@ pub struct Context {
     /// only for a painted frame (C4b-redisplay R4).
     #[allow(clippy::type_complexity)]
     // frontend callback seam avoids a core/layout dependency cycle
-    pub redisplay_fn: Option<Box<dyn FnMut(&mut Self) -> RedisplayOutcome>>,
+    pub redisplay_fn: Option<frontend_seams::RedisplayCallback>,
     /// First non-local mode-line exit deferred across the frontend's void
     /// redisplay callback. Each Context belongs to one mutator at a time;
     /// independent mutators own independent slots. Flow owns its payload's
@@ -4396,6 +4434,15 @@ pub struct Context {
     ///   the tail so every pinned offset in `context_layout_test` stays
     ///   unchanged).
     pub(crate) reclaim_participant: Option<Box<neovm_value::tagged::gc::ReclaimParticipant>>,
+    /// Per-owner stack of active key-reader invocations. Appended after the
+    /// pinned layout so every earlier `Context` offset stays put; only the
+    /// total size grows. Nested reads from timers, filters, menus, or input
+    /// methods suspend and restore the enclosing reader state here instead of
+    /// sharing `KBoard::current_key_sequence`.
+    pub(crate) key_reader_scopes: crate::emacs_core::eval::data::command_loop::KeyReaderScopeStack,
+    /// Optional late graphical-connection establisher for unhosted daemons.
+    /// Appended after the pinned layout so every earlier `Context` offset stays put.
+    pub(crate) graphical_connection_establisher: protocol::GraphicalConnectionEstablisherSlot,
 }
 
 /// Token identifying one active suspension entry in [`QuitSuspensionStack`].
@@ -8833,12 +8880,51 @@ impl Context {
             _ => Value::NIL,
         }
     }
+    /// Snapshot the active GNU platform scroll-input policy for the viewport.
+    ///
+    /// Reads only the variables that belong to the evaluator's reference
+    /// [`crate::platform_surface::PlatformSurface`] so NS-only variables
+    /// (`ns-scroll-event-delta-factor`, `ns-use-mwheel-momentum`) never leak
+    /// onto X11/Wayland/Windows and X11's `x-scroll-event-delta-factor` never
+    /// leaks onto NS/Windows.
+    pub fn scroll_input_policy(&self) -> neomacs_display_protocol::ScrollInputPolicy {
+        use crate::platform_surface::{PlatformSurface, platform_surface};
+        use neomacs_display_protocol::ScrollInputPolicy;
+        use neovm_value::intern::WellKnown;
+
+        match platform_surface() {
+            PlatformSurface::X11 => {
+                // xterm.c reads Vx_scroll_event_delta_factor from the C global
+                // in the event path (xterm.c:22802); a live `let` is visible.
+                let factor = self
+                    .builtin_var_value(WellKnown::XScrollEventDeltaFactor.id())
+                    .and_then(|value| value.as_number_f64())
+                    .filter(|factor| factor.is_finite())
+                    .unwrap_or(1.0);
+                ScrollInputPolicy::x11(factor)
+            }
+            PlatformSurface::Ns => {
+                // nsterm.m reads Vns_scroll_event_delta_factor (nsterm.m:7911-7915)
+                // and ns_use_mwheel_momentum (nsterm.m:7803-7821) in the event path.
+                let factor = self
+                    .builtin_var_value_by_name("ns-scroll-event-delta-factor")
+                    .and_then(|value| value.as_number_f64())
+                    .filter(|factor| factor.is_finite())
+                    .unwrap_or(1.0);
+                let use_mwheel_momentum = self
+                    .builtin_var_value_by_name("ns-use-mwheel-momentum")
+                    .is_none_or(|value| value.is_truthy());
+                ScrollInputPolicy::ns(factor, use_mwheel_momentum)
+            }
+            PlatformSurface::W32 => ScrollInputPolicy::generic(),
+        }
+    }
 }
 
 #[doc(hidden)]
 pub fn format_startup_value(value: Option<&Value>) -> String {
     value
-        .map(super::print::print_value)
+        .map(super::print::format_value_for_diagnostic)
         .unwrap_or_else(|| "<unbound>".to_string())
 }
 
@@ -8879,7 +8965,9 @@ pub(crate) mod frontend_seams;
 pub mod image_host;
 #[doc(hidden)]
 pub mod popup_host;
-pub use frontend_seams::{RedisplayOutcome, redisplay_painting};
+pub use frontend_seams::{
+    RedisplayCallback, RedisplayOutcome, RedisplayPassReentry, redisplay_painting,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use frontend_seams::{
     redisplay_signature_writes_for_test, reset_redisplay_signature_writes_for_test,
@@ -9281,13 +9369,17 @@ pub enum CommandErrorSeverity {
 
 /// An owned snapshot of one uncaught command signal, captured before Lisp
 /// presentation code can alter the state used to classify or render it.
+///
+/// All text fields are sealed [`crate::emacs_core::print::DiagnosticText`]
+/// values so unbounded `print_value` output cannot enter command-loop
+/// diagnostics.
 #[doc(hidden)]
 pub struct CommandLoopDiagnostic {
     severity: CommandErrorSeverity,
-    condition: String,
-    message: String,
-    signal: String,
-    backtrace: String,
+    condition: crate::emacs_core::print::DiagnosticText,
+    message: crate::emacs_core::print::DiagnosticText,
+    signal: crate::emacs_core::print::DiagnosticText,
+    backtrace: crate::emacs_core::print::DiagnosticText,
 }
 
 impl CommandLoopDiagnostic {
@@ -9295,10 +9387,10 @@ impl CommandLoopDiagnostic {
     #[doc(hidden)]
     pub fn new(
         severity: CommandErrorSeverity,
-        condition: String,
-        message: String,
-        signal: String,
-        backtrace: String,
+        condition: crate::emacs_core::print::DiagnosticText,
+        message: crate::emacs_core::print::DiagnosticText,
+        signal: crate::emacs_core::print::DiagnosticText,
+        backtrace: crate::emacs_core::print::DiagnosticText,
     ) -> Self {
         Self {
             severity,

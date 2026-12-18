@@ -33,6 +33,8 @@ mod macos_menu_bar_slots;
 #[cfg(any(target_os = "macos", test))]
 mod macos_monitors;
 #[cfg(target_os = "macos")]
+pub(crate) mod macos_pasteboard;
+#[cfg(target_os = "macos")]
 mod macos_quit_redirect;
 #[cfg(target_os = "macos")]
 mod macos_tool_bar;
@@ -43,6 +45,7 @@ mod modifier_policy_cooking_test;
 mod modifier_sides;
 mod monitor_tracker;
 mod native_size_move;
+mod pinch_input;
 mod pointer_events;
 pub(in crate::render_thread) mod render_pass;
 mod render_quality;
@@ -79,6 +82,7 @@ mod x11_monitors;
 pub use crate::window_identity::WindowIdentity;
 #[cfg(test)]
 pub(crate) use bootstrap::RenderExitCancellation;
+pub(crate) use bootstrap::build_render_event_loop_any_thread_with_display;
 #[cfg(feature = "neo-term")]
 pub use bootstrap::run_render_loop_current_thread_with_terminals;
 pub use bootstrap::{build_render_event_loop, run_render_loop, run_render_loop_current_thread};
@@ -179,10 +183,36 @@ pub fn open_gui_connection_host_with_display(
     system_name: &str,
     explicit_display: Option<&crate::display_identity::ExplicitDisplayRequest>,
 ) -> Result<NativeGuiHost, String> {
+    open_gui_connection_host_with(system_name, || {
+        bootstrap::build_render_event_loop_with_display(explicit_display)
+    })
+}
+
+/// Open the native connection from a thread that is not the process main
+/// thread, optionally forcing a specific backend/display resolved from the
+/// environment.
+///
+/// A daemon that acquires a display after startup opens its connection from a
+/// thread of its own, because the winit event loop cannot leave the thread that
+/// built it. winit refuses an off-main-thread loop unless the builder opts in,
+/// which is what this selects.
+pub fn open_gui_connection_host_any_thread(
+    system_name: &str,
+    explicit_display: Option<&crate::display_identity::ExplicitDisplayRequest>,
+) -> Result<NativeGuiHost, String> {
+    open_gui_connection_host_with(system_name, || {
+        build_render_event_loop_any_thread_with_display(explicit_display)
+    })
+}
+
+fn open_gui_connection_host_with(
+    system_name: &str,
+    build_event_loop: impl FnOnce() -> Result<RenderEventLoop, String>,
+) -> Result<NativeGuiHost, String> {
     // Wayland can consume WAYLAND_SOCKET while opening the connection.
     let resolver = crate::display_identity::DisplayIdentityResolver::capture_environment();
-    let event_loop = bootstrap::build_render_event_loop_with_display(explicit_display)
-        .map_err(|error| format!("failed to build GUI event loop: {error}"))?;
+    let event_loop =
+        build_event_loop().map_err(|error| format!("failed to build GUI event loop: {error}"))?;
     let observation = event_loop.display_observation();
     let identity = event_loop
         .display_identity(resolver, system_name)

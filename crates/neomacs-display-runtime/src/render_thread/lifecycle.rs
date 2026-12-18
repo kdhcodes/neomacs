@@ -344,7 +344,7 @@ impl RenderApp {
         // surfaces are requested; route its Quit command through Emacs.
         #[cfg(target_os = "macos")]
         {
-            super::macos_quit_redirect::install(&self.comms.input_tx);
+            super::macos_quit_redirect::install_quit_menu(&self.comms.input_tx);
             self.macos_menu_bar.install(
                 &self.comms.input_tx,
                 &self.comms.cmd_rx,
@@ -384,7 +384,7 @@ impl RenderApp {
             .primary_window()
             .is_some_and(|ws| !ws.lifecycle.is_active());
         if needs_native && self.gpu_startup.is_none() {
-            let (width, height, title, decorations_enabled, visibility) = {
+            let (width, height, title, decorations_enabled, transparent_titlebar, visibility) = {
                 let primary = self.frame_windows.primary_window().unwrap();
                 let (w, h) = primary.lifecycle.native_size();
                 let chrome = primary.lifecycle.chrome();
@@ -393,6 +393,7 @@ impl RenderApp {
                     h,
                     chrome.title.clone(),
                     chrome.decorations_enabled,
+                    chrome.transparent_titlebar,
                     primary.visibility,
                 )
             };
@@ -402,12 +403,16 @@ impl RenderApp {
                 .with_surface_size(window_size_from_emacs_pixels(width, height))
                 .with_decorations(decorations_enabled)
                 .with_transparent(true);
-            let attrs =
-                crate::window_chrome::WindowChromeController::prepare(attrs, decorations_enabled);
+            let attrs = crate::window_chrome::WindowChromeController::prepare(
+                attrs,
+                decorations_enabled,
+                transparent_titlebar,
+            );
             let attrs = crate::window_identity::apply_platform_window_identity(
                 attrs,
                 event_loop,
                 self.frame_windows.window_identity(),
+                self.frame_windows.primary_override_redirect(),
             );
 
             tracing::info!(
@@ -423,16 +428,29 @@ impl RenderApp {
                 .get_or_insert(super::startup::RequestedContentSize::new(width, height));
             match event_loop.create_window(attrs) {
                 Ok(window) => {
+                    // The compositor has configured the window, so a wait for
+                    // the GPU now ends without Lisp having to act first.
+                    self.image_metadata.mark_primary_window_mapped();
                     let window: Arc<dyn winit::window::Window> = Arc::from(window);
                     if matches!(visibility, crate::thread_comm::WindowVisibility::Iconified) {
                         window.set_minimized(true);
                     }
                     NativeTextInputPolicy::for_gui_frame().apply_to_window(window.as_ref());
                     apply_option_key_policy(window.as_ref(), self.frame_windows.option_as_alt);
+                    // Publish the X11 window ids under the pending primary id
+                    // (0); AdoptPrimaryFrame rekeys them to the real frame id.
+                    crate::native_window_id::record_native_window_ids(
+                        &self.comms.native_window_ids,
+                        0,
+                        window.as_ref(),
+                    );
 
                     if self.clipboard.is_err() {
                         self.clipboard = crate::clipboard::ClipboardService::for_display(
                             event_loop.owned_display_handle(),
+                            crate::clipboard::SelectionRefreshClient::new(
+                                self.comms.input_tx.clone(),
+                            ),
                         );
                         if let Err(err) = &self.clipboard {
                             tracing::error!("Failed to initialize clipboard service: {err}");
@@ -464,6 +482,7 @@ impl RenderApp {
                         crate::window_chrome::WindowChromeController::request_initial_content_size(
                             window.as_ref(),
                             decorations_enabled,
+                            transparent_titlebar,
                             window_size_from_emacs_pixels(width, height)
                                 .to_physical(raw_scale_factor),
                         );
@@ -665,6 +684,8 @@ impl RenderApp {
         }
         #[cfg(target_os = "linux")]
         self.flush_pending_wayland_selections(event_loop, now.into_instant());
+        #[cfg(target_os = "linux")]
+        self.report_wayland_selection_loss(event_loop);
         #[cfg(target_os = "macos")]
         {
             self.macos_menu_bar.service_test_control();
@@ -727,6 +748,9 @@ impl RenderApp {
             );
         }
         let destroyed = self.frame_windows.process_destroys();
+        for frame_id in &destroyed {
+            crate::thread_comm::remove_native_window_ids(&self.comms.native_window_ids, *frame_id);
+        }
         if self
             .tooltips
             .owner()
@@ -886,13 +910,16 @@ impl RenderApp {
         if let Some(selection_flush) = self.wayland_selections.next_flush_deadline() {
             deadline = Some(deadline.map_or(selection_flush, |d| d.min(selection_flush)));
         }
-        // A deferred application Quit must not wait for an unrelated event:
-        // keep a bounded retry deadline until the queue has room.
+        // Retry native application requests even when no new event arrives.
         #[cfg(target_os = "macos")]
-        if super::macos_quit_redirect::quit_is_pending() {
-            const QUIT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-            let quit_retry = now.plus(QUIT_RETRY_INTERVAL).into_instant();
-            deadline = Some(deadline.map_or(quit_retry, |d| d.min(quit_retry)));
+        {
+            let files_pending = super::macos_quit_redirect::deliver_pending_files();
+            if files_pending || super::macos_quit_redirect::quit_is_pending() {
+                const INPUT_RETRY_INTERVAL: std::time::Duration =
+                    std::time::Duration::from_millis(50);
+                let retry = now.plus(INPUT_RETRY_INTERVAL).into_instant();
+                deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
+            }
         }
         match deadline {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
@@ -1171,7 +1198,15 @@ impl RenderApp {
             // contribute to the aggregate rate because the cycle cannot change
             // their pixels. Color remains a function of elapsed presentation
             // time, not the number of ticks.
-            let cycle_frame = if dynamic_effects_allowed {
+            // A nil `neomacs-visual-effects-mode` withdraws the standing color-cycle
+            // clock even when a buffer-local cursor profile would keep it.
+            let cycle_frame = if dynamic_effects_allowed
+                && self
+                    .render_policy
+                    .effective_visual_config()
+                    .visual_effects
+                    .enabled
+            {
                 window_state.render.compositor.current_frame.as_ref()
             } else {
                 None
@@ -1434,13 +1469,15 @@ impl RenderApp {
     pub(super) fn observe_pending_content(&mut self, surface: winit::dpi::PhysicalSize<u32>) {
         if let Some(pending) = &self.gpu_startup {
             let window = pending.window();
-            let decorated = self
-                .frame_windows
-                .primary_window()
-                .unwrap()
-                .chrome()
-                .decorations_enabled;
-            let insets = crate::window_chrome::WindowChromeController::insets(window, decorated);
+            let (decorated, transparent_titlebar) = {
+                let chrome = self.frame_windows.primary_window().unwrap().chrome();
+                (chrome.decorations_enabled, chrome.transparent_titlebar)
+            };
+            let insets = crate::window_chrome::WindowChromeController::insets(
+                window,
+                decorated,
+                transparent_titlebar,
+            );
             let content = insets.content_size(surface.width, surface.height);
             let (width, height) = super::state::emacs_pixels_from_window_size(
                 content.0,

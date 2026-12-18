@@ -447,10 +447,7 @@ impl WindowLayoutQueryEngine {
     }
 
     pub fn synchronize(&mut self, seed: WindowLayoutQuerySeed) {
-        if self.inner.retained_window_chrome_metrics != seed.retained_window_chrome_metrics {
-            self.inner.query_cache.clear();
-        }
-        self.inner.retained_window_chrome_metrics = seed.retained_window_chrome_metrics;
+        self.inner.synchronize_window_layout_query_seed(seed);
     }
 
     pub fn query_window_layout(
@@ -3187,6 +3184,13 @@ impl LayoutEngine {
         }
     }
 
+    pub fn synchronize_window_layout_query_seed(&mut self, seed: WindowLayoutQuerySeed) {
+        if self.retained_window_chrome_metrics != seed.retained_window_chrome_metrics {
+            self.query_cache.clear();
+        }
+        self.retained_window_chrome_metrics = seed.retained_window_chrome_metrics;
+    }
+
     /// Instrumentation from the most recent `layout_frame_rust` pass.
     ///
     /// THE gate metric for the incremental-layout phases: a phase ships only
@@ -3292,6 +3296,7 @@ impl LayoutEngine {
             bootstrap.face_near_same_color_threshold,
         );
         resolver.attach_gui_distant_cache(self.committed_gui_distant_cache(frame_id, arena_epoch));
+        resolver.set_font_encoding_charset_alist_from_vars(evaluator.variables());
         if resolver.is_window_system()
             && let Some(opened) =
                 crate::font::frame_metrics::GraphicFontSizePx::new(bootstrap.font_pixel_size)
@@ -3489,6 +3494,7 @@ impl LayoutEngine {
             );
         face_resolver
             .attach_gui_distant_cache(self.committed_gui_distant_cache(frame_id, face_epoch));
+        face_resolver.set_font_encoding_charset_alist_from_vars(evaluator.variables());
         self.bind_face_composed_sources(&mut face_resolver);
         self.prepare_face_resolver_tty(&mut face_resolver, frame_id, evaluator);
         let default_resolved = face_resolver.default_face();
@@ -3943,6 +3949,7 @@ impl LayoutEngine {
                             self.font_sizing,
                             bootstrap.face_near_same_color_threshold,
                         );
+                    face_resolver.set_font_encoding_charset_alist_from_vars(evaluator.variables());
                     self.bind_face_composed_sources(&mut face_resolver);
                     self.prepare_face_resolver_tty(&mut face_resolver, frame_id, evaluator);
                     resolver_face_change_count = after_sync;
@@ -6913,16 +6920,7 @@ impl LayoutEngine {
             );
         };
 
-        // xterm.c reads Vx_scroll_event_delta_factor from the C global in
-        // the event path (xterm.c:22802); a live `let` is visible.
-        frame_display_state.scroll_input_policy.x11_delta_factor =
-            crate::neovm_bridge::visible_value(
-                evaluator,
-                crate::fixed_symbols::X_SCROLL_EVENT_DELTA_FACTOR.id(),
-            )
-            .and_then(|value| value.as_number_f64())
-            .filter(|factor| factor.is_finite())
-            .unwrap_or(1.0);
+        frame_display_state.scroll_input_policy = evaluator.scroll_input_policy();
         let sealed_face_arena = match face_seal.seal(&frame_display_state.faces, frame_face_epoch) {
             Ok(arena) => arena,
             Err(error) => {
@@ -12102,12 +12100,38 @@ impl LayoutEngine {
             evaluator.owned_root_retainer(),
         );
         let rendered_tab_bar = {
-            let (display_host, evaluator) = if face_resolver.has_tty_realization() {
-                (None, Some(&mut *evaluator))
+            let tab_bar_face_scope =
+                crate::display_source_resolver::DisplaySourceFaceScope::frame_local_with_vars(
+                    evaluator.variables(),
+                );
+            let _tab_bar_scope_roots = ScratchGcRootScope::new();
+            for value in [
+                tab_bar_face_scope.char_property_alias_alist(),
+                tab_bar_face_scope.default_text_properties(),
+                tab_bar_face_scope.font_encoding_charset_alist(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                neovm_core::emacs_core::eval::push_scratch_gc_root(value);
+            }
+            let (display_host, obarray, evaluator) = if face_resolver.has_tty_realization() {
+                (None, None, Some(&mut *evaluator))
             } else {
-                (evaluator.local_display_host_ref(), None)
+                (
+                    evaluator.local_display_host_ref(),
+                    Some(evaluator.obarray()),
+                    None,
+                )
             };
             let evaluator = std::cell::RefCell::new(evaluator);
+            let tty_category_lookup =
+                crate::display_source_resolver::RefCellCategoryLookup(&evaluator);
+            let category_lookup: &dyn crate::display_source_resolver::CategorySymbolPropertyLookup =
+                match obarray {
+                    Some(obarray) => obarray,
+                    None => &tty_category_lookup,
+                };
             let realize = |face: &mut super::neovm_bridge::ResolvedFace| {
                 if let Some(evaluator) = evaluator.borrow_mut().as_deref_mut() {
                     face_resolver.realize_for_display(face, evaluator);
@@ -12125,6 +12149,7 @@ impl LayoutEngine {
                     metrics,
                     base_face: &tab_bar_face,
                     text: tab_bar.text,
+                    face_scope: tab_bar_face_scope,
                     image_scale_environment: frame_params.image_scale_environment,
                 },
                 ChromeRowRenderServices::new(
@@ -12136,6 +12161,7 @@ impl LayoutEngine {
                 )
                 .with_pending_sync_images(pending_sync_images)
                 .with_face_realizer(realizer)
+                .with_category_lookup(Some(category_lookup))
                 .with_automatic_composition(automatic_composition),
                 display_host,
             )

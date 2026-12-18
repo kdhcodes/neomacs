@@ -8,6 +8,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use neomacs_display_protocol::ImageFontContext;
 use neomacs_display_protocol::menu::MenuBarGeneration;
 use neovm_display_identity::FrameId;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -39,11 +40,7 @@ pub use neovm_core::window::WindowMoveNotify;
 /// matching GNU w32's Lisp property.  GNU NS instead uses a named pasteboard
 /// and can observe foreign ownership; the clipboard runtime documents that
 /// explicit divergence beside its process-local state.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ClipboardSelection {
-    Clipboard,
-    Primary,
-}
+pub use neomacs_display_protocol::SelectionName as ClipboardSelection;
 
 /// Monitor information transported from the frontend to the evaluator.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +105,17 @@ pub enum PointerAction {
         delta: ScrollDelta,
         modifiers: u32,
     },
+    Pinch {
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        angle: f64,
+        modifiers: u32,
+    },
+    /// End of a touch/trackpad scroll gesture (GNU `TOUCH_END_EVENT`), used on
+    /// macOS when `ns-use-mwheel-momentum` is `nil` so `pixel-scroll-precision-mode`
+    /// can start Lisp kinetic momentum.
+    TouchEnd,
 }
 
 /// Atomic display-to-evaluator pointer input.
@@ -157,6 +165,10 @@ pub enum InputEvent {
     ApplicationQuit {
         /// Emacs frame associated with the native application-menu action.
         emacs_frame_id: u64,
+    },
+    /// A local document URL opened by the operating system.
+    ApplicationOpenFile {
+        path: String,
     },
     PositionedPointer(PositionedPointerInput),
     WindowResize {
@@ -328,6 +340,18 @@ pub enum InputEvent {
         frame_id: FrameId,
         pane_key: Option<String>,
         reply_tx: crossbeam_channel::Sender<neomacs_display_protocol::menu::NativeMenuBarSnapshot>,
+    },
+    /// Another client or the compositor took SELECTION away from this process.
+    SelectionLost {
+        selection: neomacs_display_protocol::SelectionName,
+        generation: neomacs_display_protocol::SelectionGeneration,
+    },
+    /// The native selection owner needs the live Lisp value for SELECTION
+    /// converted now to answer an external request (marker/overlay values).
+    SelectionRefreshRequest {
+        selection: neomacs_display_protocol::SelectionName,
+        generation: neomacs_display_protocol::SelectionGeneration,
+        reply: crossbeam_channel::Sender<Option<Arc<neomacs_display_protocol::SelectionOfferData>>>,
     },
     /// The render loop applied a plan that removed the items of `generation`
     /// from `[NSApp mainMenu]`: a recompute, or a cleared bar (GH #983 N2).
@@ -537,6 +561,15 @@ pub enum WindowCommand {
     },
     /// Set window decorations (title bar, borders)
     SetWindowDecorated { decorated: bool },
+    /// Set the native window appearance (`ns-appearance` frame parameter).
+    /// `frame.raw_id() == 0` also targets the adopted primary window.
+    SetFrameAppearance {
+        frame: FrameRef,
+        appearance: neomacs_display_protocol::NativeWindowAppearance,
+    },
+    /// Set whether the native titlebar appears transparent (`ns-transparent-titlebar`).
+    /// `frame.raw_id() == 0` also targets the adopted primary window.
+    SetFrameTransparentTitlebar { frame: FrameRef, transparent: bool },
     /// Create a new OS window for a top-level Emacs frame
     CreateWindow {
         frame: FrameRef,
@@ -544,6 +577,9 @@ pub enum WindowCommand {
         height: u32,
         title: String,
         geometry_hints: GuiFrameGeometryHints,
+        /// GNU's `x-no-window-manager`: create the window override-redirect so a
+        /// window manager never adopts Emacs's own frames as clients.
+        override_redirect: bool,
         visibility: WindowVisibility,
     },
     /// Associate the already-created primary OS window with its real Emacs frame ID.
@@ -912,29 +948,69 @@ pub enum ConfigCommand {
 /// request and never performs native clipboard I/O itself.
 #[derive(Debug)]
 pub enum ClipboardCommand {
-    SetText {
+    SetSelection {
         selection: ClipboardSelection,
-        text: Option<String>,
+        offer: Arc<neomacs_display_protocol::SelectionOfferData>,
         expires_at: Instant,
-        reply: Sender<Result<(), String>>,
+        reply: Sender<Result<(), neomacs_display_protocol::SelectionError>>,
     },
-    GetText {
+    ClearSelection {
         selection: ClipboardSelection,
         expires_at: Instant,
-        reply: Sender<Result<Option<neomacs_display_protocol::SelectionValue>, String>>,
+        reply: Sender<Result<(), neomacs_display_protocol::SelectionError>>,
+    },
+    GetSelection {
+        selection: ClipboardSelection,
+        request: neomacs_display_protocol::SelectionRequest,
+        expires_at: Instant,
+        reply: Sender<
+            Result<
+                neomacs_display_protocol::SelectionReply,
+                neomacs_display_protocol::SelectionError,
+            >,
+        >,
+    },
+    GetExistence {
+        selection: ClipboardSelection,
+        expires_at: Instant,
+        reply: Sender<
+            Result<
+                neomacs_display_protocol::SelectionExistence,
+                neomacs_display_protocol::SelectionError,
+            >,
+        >,
     },
     GetOwnership {
         selection: ClipboardSelection,
         expires_at: Instant,
-        reply: Sender<Result<SelectionOwner, String>>,
+        reply: Sender<Result<SelectionOwner, neomacs_display_protocol::SelectionError>>,
     },
 }
 
 impl ClipboardCommand {
+    /// The selection operation reported by transport errors for this command.
+    pub fn operation(&self) -> neomacs_display_protocol::SelectionOperation {
+        use neomacs_display_protocol::{SelectionOperation, SelectionRequest};
+        match self {
+            Self::SetSelection { .. } => SelectionOperation::Set,
+            Self::ClearSelection { .. } => SelectionOperation::Clear,
+            Self::GetSelection { request, .. } => match request {
+                SelectionRequest::Targets => SelectionOperation::Targets,
+                SelectionRequest::Timestamp | SelectionRequest::Target(_) => {
+                    SelectionOperation::Get
+                }
+            },
+            Self::GetExistence { .. } => SelectionOperation::Exists,
+            Self::GetOwnership { .. } => SelectionOperation::Owner,
+        }
+    }
+
     pub(crate) fn is_expired(&self) -> bool {
         let expires_at = match self {
-            Self::SetText { expires_at, .. }
-            | Self::GetText { expires_at, .. }
+            Self::SetSelection { expires_at, .. }
+            | Self::ClearSelection { expires_at, .. }
+            | Self::GetSelection { expires_at, .. }
+            | Self::GetExistence { expires_at, .. }
             | Self::GetOwnership { expires_at, .. } => expires_at,
         };
         Instant::now() >= *expires_at
@@ -1216,6 +1292,39 @@ impl SharedRenderCapabilities {
     }
 }
 
+/// Native X11 window ids for one Emacs GUI frame.
+///
+/// `window_id` is the frame's own X window (GNU's `window-id`); for a winit
+/// top-level with no window manager yet, `outer_window_id` is the same XID and
+/// answers GNU's `outer-window-id`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeWindowIds {
+    pub window_id: u64,
+    pub outer_window_id: u64,
+}
+
+/// Emacs frame id -> native X11 window ids.  Written by the render thread when
+/// an OS window is realized; read by the evaluator to answer the `window-id`
+/// and `outer-window-id` frame parameters.  `0` holds the adopted primary
+/// window until it learns its Emacs frame id.
+pub type SharedNativeWindowIds = Arc<Mutex<HashMap<u64, NativeWindowIds>>>;
+
+/// Move the ids recorded under the pending primary id (0) to the real frame id.
+pub fn rekey_native_window_ids(ids: &SharedNativeWindowIds, from: u64, to: u64) {
+    if let Ok(mut map) = ids.lock()
+        && let Some(ids) = map.remove(&from)
+    {
+        map.insert(to, ids);
+    }
+}
+
+/// Forget the window ids of a destroyed frame.
+pub fn remove_native_window_ids(ids: &SharedNativeWindowIds, frame_id: u64) {
+    if let Ok(mut map) = ids.lock() {
+        map.remove(&frame_id);
+    }
+}
+
 /// Communication channels between threads
 pub struct ThreadComms {
     /// Frame display state: Emacs → Render
@@ -1233,6 +1342,7 @@ pub struct ThreadComms {
     pub capabilities: Arc<SharedRenderCapabilities>,
     pub tooltip_context: Arc<neomacs_display_protocol::tooltip::TooltipContext>,
     pub frame_opacity: Arc<Mutex<FrameOpacityState>>,
+    pub native_window_ids: SharedNativeWindowIds,
     /// Latest complete auxiliary snapshot per logical frame. An occupied
     /// slot has exactly one queued PublishScrollCoverage wake.
     pub auxiliary_scroll_coverage: Arc<
@@ -1263,6 +1373,7 @@ impl ThreadComms {
             capabilities,
             tooltip_context: Arc::default(),
             frame_opacity: Arc::default(),
+            native_window_ids: Arc::default(),
             auxiliary_scroll_coverage: Arc::default(),
             image_decoder: None,
         }
@@ -1285,6 +1396,7 @@ impl ThreadComms {
             cmd_tx: self.cmd_tx,
             input_rx: self.input_rx,
             capabilities: Arc::clone(&self.capabilities),
+            native_window_ids: Arc::clone(&self.native_window_ids),
         };
 
         let render = RenderComms {
@@ -1297,6 +1409,7 @@ impl ThreadComms {
             cmd_rx: self.cmd_rx,
             input_tx: self.input_tx,
             capabilities: self.capabilities,
+            native_window_ids: self.native_window_ids,
         };
 
         (emacs, render)
@@ -1317,6 +1430,7 @@ pub struct EmacsComms {
     pub capabilities: Arc<SharedRenderCapabilities>,
     pub tooltip_context: Arc<neomacs_display_protocol::tooltip::TooltipContext>,
     pub frame_opacity: Arc<Mutex<FrameOpacityState>>,
+    pub native_window_ids: SharedNativeWindowIds,
     /// Latest complete auxiliary snapshot per logical frame. An occupied
     /// slot has exactly one queued PublishScrollCoverage wake.
     pub auxiliary_scroll_coverage: Arc<
@@ -1339,6 +1453,7 @@ pub struct RenderComms {
     pub capabilities: Arc<SharedRenderCapabilities>,
     pub tooltip_context: Arc<neomacs_display_protocol::tooltip::TooltipContext>,
     pub frame_opacity: Arc<Mutex<FrameOpacityState>>,
+    pub native_window_ids: SharedNativeWindowIds,
     /// Latest complete auxiliary snapshot per logical frame. An occupied
     /// slot has exactly one queued PublishScrollCoverage wake.
     pub auxiliary_scroll_coverage: Arc<
@@ -1439,6 +1554,8 @@ impl RenderComms {
                 | InputEvent::MonitorsChanged { .. }
                 | InputEvent::NativeMenuBarSelection { .. }
                 | InputEvent::NativeMenuBarRefreshRequest { .. }
+                | InputEvent::SelectionLost { .. }
+                | InputEvent::SelectionRefreshRequest { .. }
                 | InputEvent::NativeMenuBarItemsDiscarded { .. }
                 | InputEvent::NativeToolBarSelection { .. }
                 | InputEvent::NativeToolBarToggle { .. }
@@ -1454,10 +1571,13 @@ impl RenderComms {
             InputEvent::RawTtyBytes { .. } => "raw-tty-bytes",
             InputEvent::Key { .. } => "key",
             InputEvent::ApplicationQuit { .. } => "application-quit",
+            InputEvent::ApplicationOpenFile { .. } => "application-open-file",
             InputEvent::PositionedPointer(PositionedPointerInput { action, .. }) => match action {
                 PointerAction::Button { .. } => "positioned-pointer-button",
                 PointerAction::Move { .. } => "positioned-pointer-move",
                 PointerAction::Scroll { .. } => "positioned-pointer-scroll",
+                PointerAction::Pinch { .. } => "positioned-pointer-pinch",
+                PointerAction::TouchEnd => "positioned-pointer-touch-end",
             },
             InputEvent::WindowResize { .. } => "window-resize",
             InputEvent::WindowResizeRequestCompleted { .. } => "window-resize-request-completed",
@@ -1496,6 +1616,8 @@ impl RenderComms {
             InputEvent::MenuBarClick { .. } => "menubar-click",
             InputEvent::NativeMenuBarSelection { .. } => "native-menubar-selection",
             InputEvent::NativeMenuBarRefreshRequest { .. } => "native-menubar-refresh-request",
+            InputEvent::SelectionLost { .. } => "selection-lost",
+            InputEvent::SelectionRefreshRequest { .. } => "selection-refresh-request",
             InputEvent::NativeMenuBarItemsDiscarded { .. } => "native-menubar-items-discarded",
             InputEvent::NativeToolBarSelection { .. } => "native-toolbar-selection",
             InputEvent::NativeToolBarToggle { .. } => "native-toolbar-toggle",
